@@ -1,9 +1,39 @@
 # Lectura
 
-**Listen to recorded MP3 lectures with a synced interactive transcript, pause at any sentence, and have a live voice or text conversation with an AI tutor anchored to your exact playback timestamp.**
+**Listen to any recorded lecture, pause mid-sentence to ask questions out loud, and resume right where you left off.**
 
-- **Project Site & Deploy Guide:** https://jshearin01.github.io/lectura/
-- **Built-in Demo & Mobile PWA:** Works on iOS Safari, Android Chrome, and Desktop — installable directly to your home screen.
+Lectura follows your audio sentence by sentence so an AI tutor always knows everything spoken up to your exact timestamp—no copy-pasting transcripts or explaining where you are.
+
+- **Project Site & Walkthrough:** https://jshearin01.github.io/lectura/
+- **Works Everywhere:** Mobile-first web app installable to your iPhone, Android, or desktop home screen.
+
+---
+
+## Screenshots
+
+![Lectura desktop workspace paused at Sentence #6 with synced transcript and No-Spoilers AI Tutor reply](docs/screenshots/desktop-study.png)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/mobile-transcript.png" alt="Lectura mobile transcript and thumb-reach player bar" width="290" /><br />
+      <sub><b>Mobile · Follow Along</b><br />Highlighted synced transcript with thumb-reach controls and one-tap <b>Ask AI</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/mobile-tutor.png" alt="Lectura mobile AI tutor with live voice button and Q&A replies" width="290" /><br />
+      <sub><b>Mobile · Pause &amp; Ask Out Loud</b><br />Hands-free live voice or text Q&amp;A anchored to your exact sentence, with one-tap <b>Resume</b></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## How a Study Session Works
+
+1. **Load a recording:** Pick any MP3 lecture or talk. Bring your own transcript (`.txt`, `.md`, `.srt`, `.vtt`, or `.json`) or let Lectura transcribe it automatically with timestamps—even long recordings, with live progress and automatic resume if you refresh.
+2. **Listen & follow along:** Each sentence highlights in real time. Tap any sentence to rehear a tricky point, or adjust playback speed on the fly.
+3. **Pause & interrupt anytime:** Tap **Ask AI** the moment something loses you. Talk back and forth out loud (hands-free) or type—your tutor already knows everything covered up to that exact second, and keeps **No Spoilers** on by default so it won't ruin what comes later.
+4. **Resume right where you left off:** Tap **Resume** to pick up playback seamlessly, with your Q&A pinned on the timeline for later review. Reopen the app anytime and it returns straight to your last lecture and timestamp.
 
 ---
 
@@ -11,14 +41,13 @@
 
 - **Exact Playback-Anchored AI Context:** The tutor always knows the full transcript *and* the exact sentence (`#N` at `MM:SS`) where you paused.
 - **No Spoilers vs. Full Context Toggle:**
-  - **No Spoilers:** Strictly grounds replies in sentences `1..N` (what you've heard so far) and warns before revealing upcoming conclusions.
-  - **Full Context:** Synthesizes concepts across the entire lecture.
-- **Two Voice & Chat Modes:**
-  - **Live Voice (`gemini-4-live`):** Full-duplex 16 kHz mic capture (`AudioWorklet`) and 24 kHz audio playback with natural barge-in interruption and live captions over `/ws/live`.
-  - **Voice & Text Chat (`gemini-3.8-flash` + Gemini TTS):** Push-to-talk speech recognition (with server-side audio transcription fallback for every browser), typed chat, spoken replies, and switchable tutor styles (**Concise**, **Socratic**, **Deep Dive**).
-- **Fast Parallel Resumable MP3 Transcription:** Long MP3s are sliced cleanly on MPEG frame-sync boundaries and transcribed across parallel workers with live percentage/ETA progress, modal lock, and automatic checkpoint resume across page refreshes.
-- **Multi-Format Transcript Import:** Skip transcription entirely by attaching `.json`, `.srt`, `.vtt`, `.txt`, or `.md` lecture scripts (auto-scales timestamps to match your MP3's exact duration).
-- **Zero-Cost Local Audio + Portable `.lectura.zip` Bundles:** Large MP3 files stay fast in on-device IndexedDB while transcripts, playback bookmarks, and timeline Q&A threads sync via Google Sign-In + Firestore. Export any lecture as a single standard `.lectura.zip` (MP3 + transcript + Q&As) to AirDrop/share to your phone and re-import in one tap.
+  - **No Spoilers:** Strictly grounds replies in sentences `1..N` (what you've heard so far) and lets you know if the speaker answers your question later.
+  - **Full Context:** Connects concepts across the entire lecture.
+- **Live Voice & Voice/Text Chat:**
+  - **Live Voice (`gemini-4-live`):** Full-duplex 16 kHz mic capture and 24 kHz spoken responses with natural barge-in interruption and live captions over `/ws/live`.
+  - **Voice & Text Chat (`gemini-3.8-flash` + Gemini TTS):** Push-to-talk speech input, typed chat, spoken replies, and switchable tutor styles (**Concise**, **Socratic**, **Deep Dive**).
+- **Fast Resumable Transcription & Script Import:** Long MP3s transcribe in parallel with live percentage/ETA progress, modal protection, and checkpoint resume across refreshes—or attach an existing script to skip transcription entirely.
+- **Easy Transfer Between Devices + Cloud Sync:** Sync transcripts, listening progress, and timeline Q&A bookmarks via Google Sign-In, or export/import a single packaged `.lectura.zip` file to move an MP3 and transcript straight to your phone.
 - **Auto-Resume on Refresh / Reopen:** Remembers your last played lecture, exact timestamp, playback speed, and tutor preferences automatically.
 
 ---

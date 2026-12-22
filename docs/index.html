@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Lectura — Interactive Audio Lecture Companion with Live AI Voice Tutor</title>
+    <title>Lectura — Listen to Any Lecture, Pause &amp; Ask Out Loud</title>
     <meta
       name="description"
-      content="Open-source mobile-first PWA for listening to recorded MP3 lectures with a synced transcript, pausing at any sentence for live voice Q&A, and deploying free on Google Cloud Run."
+      content="Listen to recorded lectures with a synced transcript, pause at any sentence to talk through confusing points with an AI tutor, and resume right where you left off."
     />
     <meta name="theme-color" content="#FAF8F4" />
     <link rel="canonical" href="https://jshearin01.github.io/lectura/" />
@@ -16,10 +16,10 @@
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Lectura" />
     <meta property="og:url" content="https://jshearin01.github.io/lectura/" />
-    <meta property="og:title" content="Lectura — Pause Any Lecture, Ask the AI Beside Your Playhead" />
+    <meta property="og:title" content="Lectura — Pause Any Lecture, Ask Out Loud, Then Resume" />
     <meta
       property="og:description"
-      content="Open-source mobile PWA pairing recorded MP3 lectures with synced clickable transcripts, No-Spoilers mode, and a Gemini Live two-way voice tutor — deployable free on Google Cloud Run."
+      content="Turn recorded lectures into a two-way conversation. Follow a synced transcript, interrupt at any sentence for live voice or text Q&amp;A without spoilers, and pick up right where you paused."
     />
     <meta property="og:image" content="https://jshearin01.github.io/lectura/og-image.png" />
     <meta property="og:image:secure_url" content="https://jshearin01.github.io/lectura/og-image.png" />
@@ -28,21 +28,22 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="Lectura studio interface showing a lecture paused at Sentence #06 with No Spoilers enabled and a live AI voice tutor replying."
+      content="Lectura showing a recorded lecture paused at Sentence #06 with a live voice tutor answering a question without spoiling upcoming sentences."
     />
 
     <!-- Twitter / X Card -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Lectura — Pause Any Lecture, Ask the AI Beside Your Playhead" />
+    <meta name="twitter:title" content="Lectura — Pause Any Lecture, Ask Out Loud, Then Resume" />
     <meta
       name="twitter:description"
-      content="Synced MP3 transcripts, No-Spoilers context, and live two-way Gemini voice Q&A — open-source mobile PWA deployable free on Google Cloud Run."
+      content="Follow a synced transcript, interrupt at any sentence to talk through confusing ideas without spoilers, and resume playback right where you paused."
     />
     <meta name="twitter:image" content="https://jshearin01.github.io/lectura/og-image.png" />
     <meta
       name="twitter:image:alt"
-      content="Lectura studio interface showing a lecture paused at Sentence #06 with No Spoilers enabled and a live AI voice tutor replying."
+      content="Lectura showing a recorded lecture paused at Sentence #06 with a live voice tutor answering a question without spoiling upcoming sentences."
     />
+
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -77,7 +78,7 @@
         background: var(--canvas);
         color: var(--ink);
         font-family: var(--sans);
-        line-height: 1.6;
+        line-height: 1.62;
         -webkit-font-smoothing: antialiased;
       }
 
@@ -94,7 +95,7 @@
         position: sticky;
         top: 0;
         z-index: 20;
-        background: rgba(250, 248, 244, 0.9);
+        background: rgba(250, 248, 244, 0.92);
         backdrop-filter: blur(12px);
         border-bottom: 1px solid var(--border);
       }
@@ -144,7 +145,7 @@
       .nav-links {
         display: flex;
         align-items: center;
-        gap: 20px;
+        gap: 22px;
         font-size: 0.9rem;
         font-weight: 500;
         color: var(--ink-2);
@@ -183,25 +184,29 @@
 
       /* Hero */
       .hero {
-        padding: 72px 0 56px;
+        padding: 68px 0 56px;
         display: grid;
-        grid-template-columns: 1.12fr 0.88fr;
+        grid-template-columns: 1.08fr 0.92fr;
         gap: 44px;
         align-items: center;
       }
       .hero h1 {
         margin: 0 0 18px;
         font-family: var(--serif);
-        font-size: clamp(2.25rem, 4.4vw, 3.35rem);
+        font-size: clamp(2.2rem, 4.3vw, 3.25rem);
         font-weight: 500;
         line-height: 1.12;
         letter-spacing: -0.025em;
       }
+      .hero h1 em {
+        font-style: italic;
+        color: var(--accent);
+      }
       .hero p {
         margin: 0 0 28px;
-        font-size: 1.06rem;
+        font-size: 1.05rem;
         color: var(--ink-2);
-        max-width: 540px;
+        max-width: 520px;
       }
       .hero-actions {
         display: flex;
@@ -212,12 +217,12 @@
         margin-top: 20px;
         display: flex;
         flex-wrap: wrap;
-        gap: 16px;
-        font-size: 0.82rem;
+        gap: 12px 18px;
+        font-size: 0.84rem;
         color: var(--muted);
       }
 
-      /* Interactive Mock Studio Preview */
+      /* Interactive Story Preview Card */
       .preview-card {
         background: var(--surface);
         border: 1px solid var(--border);
@@ -226,24 +231,31 @@
         overflow: hidden;
       }
       .preview-head {
-        padding: 14px 18px;
+        padding: 13px 18px;
         background: var(--warm);
         border-bottom: 1px solid var(--border);
         display: flex;
         align-items: center;
         justify-content: space-between;
         font-family: var(--mono);
-        font-size: 0.74rem;
+        font-size: 0.72rem;
         color: var(--accent);
         font-weight: 600;
       }
-      .preview-body { padding: 18px; display: flex; flex-direction: column; gap: 10px; }
+      .preview-pill {
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        color: var(--ink-2);
+      }
+      .preview-body { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 10px; }
       .line {
         padding: 10px 12px;
         border-radius: 10px;
         border-left: 3px solid transparent;
         font-family: var(--serif);
-        font-size: 0.96rem;
+        font-size: 0.95rem;
         line-height: 1.48;
       }
       .line.played { background: var(--canvas); color: var(--ink-2); }
@@ -256,7 +268,7 @@
       .line.locked {
         background: var(--canvas);
         color: var(--muted);
-        opacity: 0.55;
+        opacity: 0.56;
       }
       .line small {
         display: block;
@@ -266,64 +278,156 @@
         margin-bottom: 3px;
       }
       .line.active small { color: var(--accent); }
-      .tutor-exchange {
-        margin-top: 6px;
-        padding: 12px 14px;
-        border-radius: 12px;
+
+      .dialogue-box {
+        margin-top: 4px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .user-ask {
+        align-self: flex-end;
+        max-width: 88%;
+        padding: 9px 13px;
+        border-radius: 13px 13px 4px 13px;
+        background: var(--ink);
+        color: #ffffff;
+        font-size: 0.84rem;
+      }
+      .tutor-reply {
+        padding: 11px 13px;
+        border-radius: 13px 13px 13px 4px;
         background: var(--teal-soft);
         border: 1px solid #c7dfe6;
-        font-size: 0.85rem;
+        font-size: 0.84rem;
         color: var(--teal);
       }
-      .tutor-exchange strong { display: block; margin-bottom: 3px; }
+      .tutor-reply strong { display: block; margin-bottom: 3px; font-size: 0.78rem; }
+      .resume-strip {
+        margin-top: 4px;
+        padding: 8px 12px;
+        border-radius: 10px;
+        background: var(--subtle);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 0.8rem;
+        color: var(--ink-2);
+      }
+      .resume-strip span strong { color: var(--teal); }
 
-      /* Features */
-      section { padding: 56px 0; }
+      /* Sections */
+      section { padding: 60px 0; }
       .section-border { border-top: 1px solid var(--border); }
+      .section-kicker {
+        font-family: var(--mono);
+        font-size: 0.74rem;
+        font-weight: 600;
+        color: var(--accent);
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 8px;
+        display: block;
+      }
       .section-title {
         margin: 0 0 10px;
         font-family: var(--serif);
-        font-size: 2rem;
+        font-size: 2.05rem;
         font-weight: 500;
         letter-spacing: -0.02em;
       }
       .section-sub {
-        margin: 0 0 32px;
+        margin: 0 0 34px;
         color: var(--ink-2);
-        max-width: 620px;
+        max-width: 600px;
+        font-size: 0.98rem;
       }
-      .features-grid {
+
+      /* 4-Step Flow */
+      .steps-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .step-card {
+        padding: 22px 20px;
+        border-radius: 16px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+      }
+      .step-num {
+        display: inline-grid;
+        place-items: center;
+        width: 32px;
+        height: 32px;
+        border-radius: 10px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-family: var(--mono);
+        font-size: 0.84rem;
+        font-weight: 600;
+        margin-bottom: 14px;
+      }
+      .step-card h3 {
+        margin: 0 0 8px;
+        font-family: var(--serif);
+        font-size: 1.2rem;
+        font-weight: 500;
+      }
+      .step-card p {
+        margin: 0;
+        font-size: 0.89rem;
+        color: var(--ink-2);
+      }
+
+      /* Everyday Learning Benefits */
+      .benefits-grid {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 18px;
       }
-      .feature-card {
+      .benefit-card {
         padding: 22px;
         border-radius: 16px;
         background: var(--surface);
         border: 1px solid var(--border);
       }
-      .feature-tag {
-        font-family: var(--mono);
-        font-size: 0.72rem;
-        font-weight: 600;
-        color: var(--accent);
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-      }
-      .feature-card h3 {
-        margin: 8px 0 8px;
+      .benefit-card h3 {
+        margin: 0 0 8px;
         font-family: var(--serif);
-        font-size: 1.24rem;
+        font-size: 1.22rem;
         font-weight: 500;
       }
-      .feature-card p {
+      .benefit-card p {
         margin: 0;
         font-size: 0.9rem;
         color: var(--ink-2);
       }
 
-      /* Deploy Tabs & Code Blocks */
+      /* Use Cases Strip */
+      .usecases {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .usecase-item {
+        padding: 20px 22px;
+        border-radius: 14px;
+        background: var(--warm);
+        border: 1px solid var(--border);
+      }
+      .usecase-item h3 {
+        margin: 0 0 6px;
+        font-size: 1rem;
+        font-weight: 600;
+      }
+      .usecase-item p {
+        margin: 0;
+        font-size: 0.89rem;
+        color: var(--ink-2);
+      }
+
+      /* Deploy Section */
       .tabs {
         display: inline-flex;
         flex-wrap: wrap;
@@ -391,28 +495,6 @@
         color: var(--ink-2);
       }
 
-      /* Architecture */
-      .arch-grid {
-        display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 14px;
-      }
-      .arch-box {
-        padding: 18px;
-        border-radius: 14px;
-        background: var(--surface);
-        border: 1px solid var(--border);
-      }
-      .arch-box h4 {
-        margin: 0 0 6px;
-        font-size: 0.94rem;
-      }
-      .arch-box p {
-        margin: 0;
-        font-size: 0.84rem;
-        color: var(--ink-2);
-      }
-
       footer {
         border-top: 1px solid var(--border);
         padding: 32px 0 48px;
@@ -427,14 +509,106 @@
         gap: 12px;
       }
 
-      @media (max-width: 860px) {
+      /* Screenshots Showcase */
+      .shots-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 32px;
+      }
+      .shot-figure {
+        margin: 0;
+      }
+      .desktop-frame {
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-radius: 18px;
+        overflow: hidden;
+        box-shadow: 0 20px 50px rgba(26, 25, 23, 0.09);
+      }
+      .frame-chrome {
+        height: 36px;
+        padding: 0 14px;
+        background: var(--warm);
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .frame-dots {
+        display: inline-flex;
+        gap: 6px;
+      }
+      .frame-dots span {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--border-strong);
+      }
+      .frame-label {
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        color: var(--muted);
+      }
+      .desktop-frame img {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+      .shot-caption {
+        margin-top: 12px;
+        font-size: 0.88rem;
+        color: var(--ink-2);
+        text-align: center;
+      }
+      .shot-caption strong {
+        color: var(--ink);
+      }
+
+      .mobile-shots-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 28px;
+        max-width: 760px;
+        margin: 0 auto;
+        width: 100%;
+      }
+      .phone-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+      .phone-frame {
+        width: 100%;
+        max-width: 312px;
+        padding: 10px;
+        border-radius: 34px;
+        background: var(--ink);
+        box-shadow: 0 22px 48px rgba(26, 25, 23, 0.16);
+      }
+      .phone-screen {
+        border-radius: 25px;
+        overflow: hidden;
+        background: var(--canvas);
+      }
+      .phone-screen img {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+
+      @media (max-width: 900px) {
         .hero { grid-template-columns: 1fr; padding: 44px 0 36px; gap: 28px; }
-        .features-grid { grid-template-columns: 1fr; }
-        .arch-grid { grid-template-columns: 1fr 1fr; }
+        .steps-grid { grid-template-columns: 1fr 1fr; }
+        .benefits-grid { grid-template-columns: 1fr; }
+        .usecases { grid-template-columns: 1fr; }
         .nav-links a.hide-sm { display: none; }
       }
-      @media (max-width: 520px) {
-        .arch-grid { grid-template-columns: 1fr; }
+      @media (max-width: 640px) {
+        .mobile-shots-grid { grid-template-columns: 1fr; }
+      }
+      @media (max-width: 560px) {
+        .steps-grid { grid-template-columns: 1fr; }
       }
     </style>
   </head>
@@ -449,9 +623,10 @@
         </a>
 
         <nav class="nav-links" aria-label="Primary">
-          <a class="hide-sm" href="#features">Features</a>
-          <a class="hide-sm" href="#deploy">Self-Host &amp; Deploy</a>
-          <a class="hide-sm" href="#architecture">Architecture</a>
+          <a class="hide-sm" href="#how-it-works">How It Works</a>
+          <a class="hide-sm" href="#screenshots">Screenshots</a>
+          <a class="hide-sm" href="#experience">Study Experience</a>
+          <a class="hide-sm" href="#deploy">Host Your Own</a>
           <a class="btn btn-secondary btn-sm" href="https://github.com/jshearin01/lectura">GitHub</a>
         </nav>
       </div>
@@ -460,27 +635,27 @@
     <main>
       <section class="container hero">
         <div>
-          <h1>Pause any lecture. Ask the AI sitting beside your playhead.</h1>
+          <h1>Listen to any lecture. Pause mid-sentence and <em>talk it through.</em></h1>
           <p>
-            Lectura is an open-source, mobile-first Progressive Web App that pairs recorded MP3 lectures with a synced clickable transcript and a Gemini Live voice tutor anchored to the exact sentence you just heard.
+            Listening to a recorded class or deep-dive talk shouldn’t feel one-way. Lectura follows along sentence by sentence—so whenever something loses you or sparks a question, you can pause, ask out loud, go back and forth until it clicks, and press play right where you left off.
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="#deploy">Clone &amp; Deploy Free</a>
-            <a class="btn btn-secondary" href="https://github.com/jshearin01/lectura">View Source on GitHub</a>
+            <a class="btn btn-primary" href="#how-it-works">See How It Works</a>
+            <a class="btn btn-secondary" href="#deploy">Clone &amp; Host Free</a>
           </div>
           <div class="hero-meta">
-            <span>Serverless on Google Cloud Run</span>
+            <span>Works on iPhone, Android &amp; Desktop</span>
             <span>·</span>
-            <span>Installable iOS &amp; Android PWA</span>
+            <span>Live Voice &amp; Text Chat</span>
             <span>·</span>
-            <span>MIT Licensed</span>
+            <span>Free &amp; Open Source</span>
           </div>
         </div>
 
-        <div class="preview-card" aria-label="Example lecture interrupt preview">
+        <div class="preview-card" aria-label="Example of pausing a lecture to ask a question">
           <div class="preview-head">
-            <span>ANCHORED · SENTENCE #06 · 0:35</span>
-            <span>NO SPOILERS</span>
+            <span>PAUSED AT SENTENCE #06 · 0:35</span>
+            <span class="preview-pill">No Spoilers</span>
           </div>
           <div class="preview-body">
             <div class="line played">
@@ -488,91 +663,225 @@
               By the time you reached the final chapter, early details had blurred together or vanished completely.
             </div>
             <div class="line active">
-              <small>#06 · 0:35 · PAUSED HERE</small>
+              <small>#06 · 0:35 · YOU PAUSED HERE</small>
               Researchers called this the information bottleneck, and it also forced training to run sequentially rather than in parallel.
             </div>
             <div class="line locked">
-              <small>#07 · 0:41 · NOT PLAYED YET</small>
+              <small>#07 · 0:41 · UP NEXT</small>
               In 2017, the Transformer architecture broke through that bottleneck...
             </div>
-            <div class="tutor-exchange">
-              <strong>Live Voice Q&amp;A · Concise Tutor</strong>
-              “Because an RNN compresses every earlier word into one fixed-size vector, early context gets overwritten—and step 100 can't run until step 99 finishes. Ready to hit Resume? The speaker introduces the breakthrough next.”
+            <div class="dialogue-box">
+              <div class="user-ask">“Wait—why couldn’t they train it in parallel?”</div>
+              <div class="tutor-reply">
+                <strong>AI Tutor · Speaking live</strong>
+                Because word 50 depends on the summary left behind by word 49, so the computer has to wait in line word by word. Ready to keep listening? The speaker is about to explain how that changed.
+              </div>
+            </div>
+            <div class="resume-strip">
+              <span>Saved as a Q&amp;A marker at 0:35</span>
+              <span><strong>▶ Resume Lecture</strong></span>
             </div>
           </div>
         </div>
       </section>
 
-      <section id="features" class="section-border">
+      <section id="how-it-works" class="section-border">
         <div class="container">
-          <h2 class="section-title">Designed for deep listening on phone and desktop</h2>
+          <span class="section-kicker">How a session flows</span>
+          <h2 class="section-title">From passive listening to active understanding</h2>
           <p class="section-sub">
-            Every interaction keeps your lecture flow effortless—from frame-accurate MP3 chunking to portable offline-ready transfers.
+            You never have to copy-paste transcripts into a chat box or explain where you are in the recording. Lectura keeps your place automatically.
           </p>
 
-          <div class="features-grid">
-            <article class="feature-card">
-              <span class="feature-tag">Context Anchor</span>
-              <h3>No Spoilers or Full Context</h3>
+          <div class="steps-grid">
+            <article class="step-card">
+              <span class="step-num">01</span>
+              <h3>Load a recording</h3>
               <p>
-                Switch between <strong>No Spoilers</strong> (answers grounded strictly in sentences <code>1..N</code> played so far) and <strong>Full Context</strong> to synthesize earlier and upcoming points.
+                Pick any MP3 lecture or study audio. Bring your own transcript (plain text, Markdown, or subtitles) or let Lectura transcribe it automatically with timestamps—even long hour-long recordings.
               </p>
             </article>
 
-            <article class="feature-card">
-              <span class="feature-tag">Live + Turn-Based Voice</span>
-              <h3>Gemini Live API &amp; Chat Fallback</h3>
+            <article class="step-card">
+              <span class="step-num">02</span>
+              <h3>Listen &amp; follow along</h3>
               <p>
-                Talk hands-free with low-latency bidirectional audio (<code>gemini-4-live</code>) with barge-in interruption, or switch to push-to-talk STT + Gemini TTS + typed chat in Concise, Socratic, or Deep Dive styles.
+                Each sentence highlights in real time as the speaker talks. Tap any sentence to jump straight back and rehear a tricky line, or adjust playback speed on the fly.
               </p>
             </article>
 
-            <article class="feature-card">
-              <span class="feature-tag">Fast Transcription</span>
-              <h3>Parallel Chunked &amp; Resumable</h3>
+            <article class="step-card">
+              <span class="step-num">03</span>
+              <h3>Pause &amp; interrupt anytime</h3>
               <p>
-                Long MP3s slice on MPEG frame boundaries and transcribe in parallel with live %/ETA progress, modal lock, and automatic checkpoint resume after page refreshes—or attach <code>.json</code>, <code>.srt</code>, <code>.vtt</code>, <code>.txt</code>, or <code>.md</code> directly.
+                Hit <strong>Pause &amp; Ask</strong> the moment a question pops into your head. Talk out loud or type—your tutor already knows everything spoken up to that exact second.
               </p>
             </article>
 
-            <article class="feature-card">
-              <span class="feature-tag">Zero Storage Cost</span>
-              <h3>Portable .lectura.zip Transfer</h3>
+            <article class="step-card">
+              <span class="step-num">04</span>
+              <h3>Go back &amp; forth, then resume</h3>
               <p>
-                Large MP3s cache locally in browser IndexedDB while transcripts &amp; timeline Q&amp;A markers sync via Firestore. Export one standard <code>.lectura.zip</code> bundle (MP3 + transcript + Q&amp;As) to AirDrop or share to your phone.
+                Ask follow-ups, request an analogy, or get quizzed until the idea truly sticks. Tap <strong>Resume</strong> to pick up playback right where you paused, with your Q&amp;A pinned on the timeline.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="screenshots" class="section-border">
+        <div class="container">
+          <span class="section-kicker">See it in action</span>
+          <h2 class="section-title">Calm on desktop, thumb-friendly on your phone</h2>
+          <p class="section-sub">
+            Your transcript stays anchored to the speaker’s exact sentence while your tutor sits beside it—ready whenever you pause.
+          </p>
+
+          <div class="shots-stack">
+            <figure class="shot-figure">
+              <div class="desktop-frame">
+                <div class="frame-chrome" aria-hidden="true">
+                  <span class="frame-dots"><span></span><span></span><span></span></span>
+                  <span class="frame-label">Desktop · Synced Transcript &amp; Live Tutor</span>
+                  <span style="width: 39px;"></span>
+                </div>
+                <img
+                  src="./screenshots/desktop-study.png"
+                  alt="Lectura desktop view paused at Sentence #6 with upcoming lines dimmed in No Spoilers mode and the AI Tutor explaining the concept on the right"
+                  loading="lazy"
+                />
+              </div>
+              <figcaption class="shot-caption">
+                <strong>Desktop study view:</strong> Active sentence highlighted on the left with upcoming lines softly dimmed in <em>No Spoilers</em> mode; pause and talk it through on the right, then hit <strong>Resume</strong>.
+              </figcaption>
+            </figure>
+
+            <div class="mobile-shots-grid">
+              <figure class="shot-figure phone-card">
+                <div class="phone-frame">
+                  <div class="phone-screen">
+                    <img
+                      src="./screenshots/mobile-transcript.png"
+                      alt="Lectura on mobile showing the highlighted lecture transcript and thumb-reach bottom playback bar with Ask AI button"
+                      loading="lazy"
+                    />
+                  </div>
+                </div>
+                <figcaption class="shot-caption">
+                  <strong>Mobile · Follow along:</strong> Tap any sentence to jump back, scrub one-handed, or hit <strong>Ask AI</strong> right from the bottom bar.
+                </figcaption>
+              </figure>
+
+              <figure class="shot-figure phone-card">
+                <div class="phone-frame">
+                  <div class="phone-screen">
+                    <img
+                      src="./screenshots/mobile-tutor.png"
+                      alt="Lectura on mobile showing the AI Tutor tab with live voice talk button, Q&A conversation, and Resume button"
+                      loading="lazy"
+                    />
+                  </div>
+                </div>
+                <figcaption class="shot-caption">
+                  <strong>Mobile · Pause &amp; ask out loud:</strong> Talk hands-free or type a follow-up question, listen to replies aloud, and tap <strong>Resume</strong> to continue.
+                </figcaption>
+              </figure>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="experience" class="section-border">
+        <div class="container">
+          <span class="section-kicker">Study experience</span>
+          <h2 class="section-title">Designed around how people actually learn</h2>
+          <p class="section-sub">
+            Thoughtful controls that stay out of your way while you listen and show up right when you pause.
+          </p>
+
+          <div class="benefits-grid">
+            <article class="benefit-card">
+              <h3>No Spoilers—unless you ask</h3>
+              <p>
+                Keep <strong>No Spoilers</strong> on so answers rely only on what you’ve heard so far—the tutor even lets you know when the speaker covers your question later. Flip to <strong>Full Context</strong> anytime to connect ideas across the entire talk.
               </p>
             </article>
 
-            <article class="feature-card">
-              <span class="feature-tag">Mobile PWA</span>
-              <h3>Thumb-Zone Ergonomics</h3>
+            <article class="benefit-card">
+              <h3>Hands-free voice or quiet chat</h3>
               <p>
-                Unified bottom mobile player dock with touch scrubbing, lock-screen media controls, full-width transcript cards, collapsible Tutor settings, and instant playback resume across refreshes.
+                Have a natural back-and-forth voice conversation while walking or commuting (you can even interrupt the tutor mid-sentence), or switch to typed chat with optional spoken replies when you’re in a library or cafe.
               </p>
             </article>
 
-            <article class="feature-card">
-              <span class="feature-tag">Timeline Review</span>
-              <h3>Pinned Q&amp;A Markers</h3>
+            <article class="benefit-card">
+              <h3>Choose your tutor’s style</h3>
               <p>
-                Every interrupt drops a marker right onto the audio scrubber and sentence row so you can jump back, replay the spoken answer, or continue asking follow-ups days later.
+                Switch between <strong>Concise</strong> for a quick 2-sentence answer so you can get right back to listening, <strong>Socratic</strong> for guiding questions that build intuition, or <strong>Deep Dive</strong> for worked examples and analogies.
               </p>
             </article>
+
+            <article class="benefit-card">
+              <h3>Timeline Q&amp;A bookmarks</h3>
+              <p>
+                Every interruption drops a marker right onto the audio scrubber and sentence row. Before an exam or meeting, tap any marker to jump to that moment and review or continue the conversation.
+              </p>
+            </article>
+
+            <article class="benefit-card">
+              <h3>Pick up right where you stopped</h3>
+              <p>
+                Close your phone or refresh your browser and Lectura reopens straight to your last lecture and exact timestamp, ready to continue listening with one tap.
+              </p>
+            </article>
+
+            <article class="benefit-card">
+              <h3>Feels like an app on your phone</h3>
+              <p>
+                Add Lectura to your iPhone or Android home screen for full-screen listening, lock-screen play/pause controls, thumb-reach scrubbing, and easy transfer of lectures between your laptop and phone.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-border">
+        <div class="container">
+          <span class="section-kicker">Where it shines</span>
+          <h2 class="section-title">Great for any audio you want to truly absorb</h2>
+          <div class="usecases">
+            <div class="usecase-item">
+              <h3>University lectures &amp; exam prep</h3>
+              <p>Stop rewinding the same 30 seconds five times. Ask the tutor to re-explain a proof, formula, or definition in plain English right when the professor says it.</p>
+            </div>
+            <div class="usecase-item">
+              <h3>Technical &amp; career deep-dives</h3>
+              <p>Listen to architecture talks or interview prep lectures on your commute, interrupt with hands-free voice to test your understanding, and keep every Q&amp;A saved for review.</p>
+            </div>
+            <div class="usecase-item">
+              <h3>Dense podcasts &amp; talks</h3>
+              <p>Ask for background context on an unfamiliar person, paper, or historical reference without losing your place or opening ten browser tabs.</p>
+            </div>
+            <div class="usecase-item">
+              <h3>Study groups &amp; self-paced courses</h3>
+              <p>Pair an existing course script with audio in seconds and share a single packaged lecture file between your laptop and phone so your notes and markers follow you everywhere.</p>
+            </div>
           </div>
         </div>
       </section>
 
       <section id="deploy" class="section-border">
         <div class="container">
-          <h2 class="section-title">Clone and deploy your own instance</h2>
+          <span class="section-kicker">Open source · Self-host</span>
+          <h2 class="section-title">Clone and run your own copy</h2>
           <p class="section-sub">
-            Run locally in under a minute or deploy serverlessly to Google Cloud Run for free on Starter Tier.
+            Lectura ships with a built-in spoken demo lecture so you can try it immediately—run it locally in a minute or host your own copy for free on Google Cloud Run.
           </p>
 
           <div class="tabs" role="tablist">
-            <button class="tab-btn active" data-tab="local" role="tab" aria-selected="true">1. Run Locally</button>
-            <button class="tab-btn" data-tab="starter" role="tab" aria-selected="false">2. Free Cloud Run (Starter Tier)</button>
-            <button class="tab-btn" data-tab="byop" role="tab" aria-selected="false">3. Standard GCP + Secret Manager</button>
+            <button class="tab-btn active" data-tab="local" role="tab" aria-selected="true">Run Locally</button>
+            <button class="tab-btn" data-tab="starter" role="tab" aria-selected="false">Host Free on Google Cloud</button>
+            <button class="tab-btn" data-tab="byop" role="tab" aria-selected="false">Existing GCP Project</button>
           </div>
 
           <div class="tab-panel active" id="panel-local">
@@ -583,25 +892,25 @@ cd lectura
 npm install
 npm run build
 
-# Start with your free Google AI Studio key (https://aistudio.google.com/apikey)
+# Start with a free Gemini API key (https://aistudio.google.com/apikey)
 GEMINI_API_KEY="your-gemini-api-key" npm start
 
 # Open http://localhost:8080</pre>
             </div>
             <div class="callout">
-              <strong>Demo included:</strong> Lectura ships with a spoken demo MP3 and aligned transcript so you can test playback, No-Spoilers mode, and Live Voice immediately. Add <code>firebase-applet-config.json</code> (from <code>firebase-applet-config.example.json</code>) whenever you want Google Sign-In + Firestore sync.
+              <strong>Ready out of the box:</strong> A spoken demo lecture is bundled in, so you can press Play, pause mid-sentence, and try live voice right away. Add <code>firebase-applet-config.json</code> whenever you want Google Sign-In and cross-device sync.
             </div>
           </div>
 
           <div class="tab-panel" id="panel-starter">
             <div class="code-card">
               <button class="copy-btn" data-copy="code-starter">Copy</button>
-              <pre id="code-starter"># 1. Provision a free billing-free Google Cloud Starter Tier project
+              <pre id="code-starter"># 1. Create a free billing-free Google Cloud Starter Tier project
 gcloud alpha express projects create --no-write-metadata
 PROJECT_ID=$(gcloud config get project)
 REGION="us-east1"
 
-# 2. Register Firebase Web App &amp; named Firestore Enterprise database
+# 2. Set up Google Sign-In &amp; Firestore database for syncing transcripts and Q&amp;As
 APP_ID=$(gcloud alpha firebase apps create \
   --project="${PROJECT_ID}" --platform=web --display-name="Lectura" \
   --format="value(appId)")
@@ -615,18 +924,17 @@ gcloud firestore databases create \
 
 python3 -c "import json; p='firebase-applet-config.json'; d=json.load(open(p)); d['firestoreDatabaseId']='lectura-db'; json.dump(d,open(p,'w'),indent=2)"
 
-# 3. Release owner-only Firestore security rules
 gcloud alpha firebase security-rules release "cloud.firestore/lectura-db" \
   --source=firestore.rules --project="${PROJECT_ID}"
 
-# 4. Build, prune devDependencies &amp; deploy directly to Cloud Run
+# 3. Build &amp; deploy to Cloud Run
 npm install &amp;&amp; npm run build &amp;&amp; npm prune --omit=dev
 gcloud alpha run deploy lectura \
   --project="${PROJECT_ID}" --source . --no-build --base-image=nodejs22 \
   --run-upload --region="${REGION}" --allow-unauthenticated \
   --max=1 --no-cpu-boost
 
-# 5. Authorize deployed Cloud Run URLs for Google Sign-In
+# 4. Authorize your live URL for Google Sign-In
 SERVICE_URLS=$(gcloud run services describe lectura \
   --project="${PROJECT_ID}" --region="${REGION}" \
   --format='value(metadata.annotations."run.googleapis.com/urls")' | tr -d '[]" ')
@@ -636,49 +944,23 @@ gcloud alpha firebase auth providers enable \
   --redirect-uris="${SERVICE_URLS},http://localhost"</pre>
             </div>
             <div class="callout">
-              <strong>Starter Tier security note:</strong> Starter Tier does not include Cloud Secret Manager, so Lectura never stores plaintext API keys in env vars. Open your deployed URL and tap <strong>Set AI Key</strong> to store your Gemini key strictly on-device in your browser.
+              Open your live URL, add it to your phone’s home screen, and tap <strong>Set AI Key</strong> to connect your free Google AI Studio key directly on your device.
             </div>
           </div>
 
           <div class="tab-panel" id="panel-byop">
             <div class="code-card">
               <button class="copy-btn" data-copy="code-byop">Copy</button>
-              <pre id="code-byop"># Store GEMINI_API_KEY securely in Cloud Secret Manager
+              <pre id="code-byop"># Store your Gemini API key in Cloud Secret Manager
 printf '%s' "${GEMINI_API_KEY}" | gcloud secrets create gemini-api-key \
   --project="${PROJECT_ID}" --data-file=-
 
-# Deploy with Secret Manager mounted (no per-device key prompt needed)
+# Deploy with Secret Manager attached
 npm install &amp;&amp; npm run build &amp;&amp; npm prune --omit=dev
 gcloud alpha run deploy lectura \
   --project="${PROJECT_ID}" --source . --no-build --base-image=nodejs22 \
   --run-upload --region="${REGION}" --allow-unauthenticated \
   --set-secrets=GEMINI_API_KEY=gemini-api-key:latest</pre>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section id="architecture" class="section-border">
-        <div class="container">
-          <h2 class="section-title">Clean, serverless architecture</h2>
-          <p class="section-sub">Zero managed VMs, zero cloud audio storage bills, strict per-user Firestore rules.</p>
-
-          <div class="arch-grid">
-            <div class="arch-box">
-              <h4>Mobile PWA Client</h4>
-              <p>React + Vite + Vanilla CSS, AudioWorklet 16 kHz mic capture, Media Session lock-screen controls, IndexedDB MP3 cache, and offline Service Worker.</p>
-            </div>
-            <div class="arch-box">
-              <h4>Cloud Run Server</h4>
-              <p>Lean Node.js 22 + Express + WebSocket proxy (<code>/ws/live</code>, <code>/api/chat</code>, <code>/api/tts</code>, <code>/api/transcribe-chunk</code>) with per-IP rate limiting.</p>
-            </div>
-            <div class="arch-box">
-              <h4>Gemini Multimodal Suite</h4>
-              <p><code>gemini-4-live</code> for real-time audio Q&amp;A, <code>gemini-3.8-flash</code> for chat, <code>gemini-3.5-flash-lite</code> for parallel chunk transcription, and Gemini TTS.</p>
-            </div>
-            <div class="arch-box">
-              <h4>Firebase Auth &amp; Firestore</h4>
-              <p>Google Sign-In plus owner-only <code>firestore.rules</code> (5/5 audited) syncing transcripts, playback bookmarks, and timeline Q&amp;A markers.</p>
             </div>
           </div>
         </div>
