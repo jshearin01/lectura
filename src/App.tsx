@@ -1,0 +1,1287 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { BookOpen, Play, Share2, Sparkles, Upload, X } from 'lucide-react';
+import type {
+  InteractionMode,
+  LectureRecord,
+  QaMessage,
+  QaThreadRecord,
+  SpoilerMode,
+  TranscriptSentence,
+  TutorStyle,
+} from './types';
+import {
+  auth,
+  createLectureDoc,
+  deleteLectureDoc,
+  deleteQaThreadDoc,
+  getStandaloneAuthUrl,
+  isEmbeddedIframe,
+  isFirebaseConfigured,
+  normalizeLocalhostForAuth,
+  saveQaThreadDoc,
+  signInWithGoogle,
+  signOutUser,
+  subscribeUserLectures,
+  subscribeUserThreads,
+  updateLectureProgress,
+} from './lib/firebase';
+import { deleteAudioBlob, getAudioBlob, listCachedAudioIds, saveAudioBlob } from './lib/audioCache';
+import { loadDemoLecture } from './lib/demoLecture';
+import { findActiveSentenceIndex, formatTime } from './lib/transcriptParser';
+import type { UnpackedBundle } from './lib/lectureBundle';
+import {
+  dismissIosInstallTip,
+  isIosInstallTipDismissed,
+  loadPersistedPlayback,
+  savePersistedPlayback,
+  type PersistedPlaybackState,
+} from './lib/playbackPersistence';
+import { loadPendingTranscribeJob } from './lib/chunkedTranscriber';
+import { Header } from './components/Header';
+import { AudioPlayer } from './components/AudioPlayer';
+import { MobilePlayerDock } from './components/MobilePlayerDock';
+import { TranscriptView } from './components/TranscriptView';
+import { TutorPanel } from './components/TutorPanel';
+import { LibraryModal } from './components/LibraryModal';
+import { UploadModal } from './components/UploadModal';
+import { ApiKeyModal } from './components/ApiKeyModal';
+import { ExportModal } from './components/ExportModal';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 1.75, 2];
+const CLIENT_KEY_STORAGE = 'lectura_gemini_api_key';
+
+export default function App() {
+  const initialSaved = useMemo(() => loadPersistedPlayback(), []);
+
+  const [user, setUser] = useState<User | null>(null);
+  const [authResolved, setAuthResolved] = useState(!isFirebaseConfigured);
+  const [lecturesHydrated, setLecturesHydrated] = useState(!isFirebaseConfigured);
+  const [authBanner, setAuthBanner] = useState<{ message: string; showStandaloneLink?: boolean } | null>(null);
+  const [serverAiConfigured, setServerAiConfigured] = useState<boolean>(true);
+  const [clientApiKey, setClientApiKey] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(CLIENT_KEY_STORAGE) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [isApiKeyOpen, setIsApiKeyOpen] = useState(false);
+  const [demoLecture, setDemoLecture] = useState<LectureRecord | null>(null);
+  const [userLectures, setUserLectures] = useState<LectureRecord[]>([]);
+  const [userThreads, setUserThreads] = useState<QaThreadRecord[]>([]);
+  const [activeLectureId, setActiveLectureId] = useState<string>(initialSaved.lectureId);
+  const [cachedAudioIds, setCachedAudioIds] = useState<Set<string>>(new Set());
+
+  // Audio playback state
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
+  const lastSavedProgressRef = useRef<number>(0);
+  const lastLocalPersistRef = useRef<number>(0);
+  const positionsMapRef = useRef<Record<string, number>>({ ...initialSaved.positionsByLecture });
+  const pendingRestoreRef = useRef<{
+    lectureId: string;
+    targetTimeSec: number;
+    shouldAutoPlay: boolean;
+  } | null>({
+    lectureId: initialSaved.lectureId,
+    targetTimeSec:
+      initialSaved.currentTimeSec > 0
+        ? initialSaved.currentTimeSec
+        : initialSaved.positionsByLecture[initialSaved.lectureId] || 0,
+    shouldAutoPlay: initialSaved.wasPlaying,
+  });
+
+  const [audioSrc, setAudioSrc] = useState<string>('');
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTimeSec, setCurrentTimeSec] = useState(
+    initialSaved.currentTimeSec > 0 ? initialSaved.currentTimeSec : 0
+  );
+  const [durationSec, setDurationSec] = useState(0);
+  const [playbackRate, setPlaybackRate] = useState(initialSaved.playbackRate);
+  const [resumePromptSec, setResumePromptSec] = useState<number | null>(null);
+
+  // Tutor state (restored from last session)
+  const [spoilerMode, setSpoilerMode] = useState<SpoilerMode>(initialSaved.spoilerMode);
+  const [tutorStyle, setTutorStyle] = useState<TutorStyle>(initialSaved.tutorStyle);
+  const [interactionMode, setInteractionMode] = useState<InteractionMode>(initialSaved.interactionMode);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [draftMessages, setDraftMessages] = useState<QaMessage[]>([]);
+  const [draftAnchor, setDraftAnchor] = useState<{ timeSec: number; sentenceIndex: number; text: string } | null>(null);
+  const [isInterruptOpen, setIsInterruptOpen] = useState(false);
+  const [isLiveActive, setIsLiveActive] = useState(false);
+  const [liveAutoStartNonce, setLiveAutoStartNonce] = useState(0);
+
+  // Mobile & modal UI state
+  const [mobileView, setMobileView] = useState<'transcript' | 'tutor'>('transcript');
+  const [isLibraryOpen, setIsLibraryOpen] = useState(false);
+  const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [uploadInitialMode, setUploadInitialMode] = useState<'create' | 'import'>('create');
+  const [autoResumePendingTx, setAutoResumePendingTx] = useState(false);
+  const [exportLectureTarget, setExportLectureTarget] = useState<LectureRecord | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [deferredInstall, setDeferredInstall] = useState<BeforeInstallPromptEvent | null>(null);
+  const [showIosInstallTip, setShowIosInstallTip] = useState(false);
+  const attachMissingInputRef = useRef<HTMLInputElement | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  const persistSnapshot = useCallback(
+    (overrides?: Partial<PersistedPlaybackState>) => {
+      const lecId = overrides?.lectureId ?? activeLectureId;
+      const liveTime =
+        overrides?.currentTimeSec ??
+        (audioRef.current && Number.isFinite(audioRef.current.currentTime)
+          ? audioRef.current.currentTime
+          : currentTimeSec);
+      const playingNow =
+        overrides?.wasPlaying ?? (audioRef.current ? !audioRef.current.paused : isPlaying);
+
+      if (lecId && liveTime >= 0) {
+        positionsMapRef.current[lecId] = Number(liveTime.toFixed(2));
+      }
+
+      savePersistedPlayback({
+        lectureId: lecId,
+        currentTimeSec: Number((liveTime || 0).toFixed(2)),
+        playbackRate: overrides?.playbackRate ?? playbackRate,
+        wasPlaying: Boolean(playingNow),
+        spoilerMode: overrides?.spoilerMode ?? spoilerMode,
+        tutorStyle: overrides?.tutorStyle ?? tutorStyle,
+        interactionMode: overrides?.interactionMode ?? interactionMode,
+        positionsByLecture: positionsMapRef.current,
+        updatedAt: Date.now(),
+      });
+    },
+    [activeLectureId, currentTimeSec, isPlaying, playbackRate, spoilerMode, tutorStyle, interactionMode]
+  );
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3600);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Persist live playback state right before browser tab closes, refreshes, or mobile PWA suspends
+  useEffect(() => {
+    const flushState = () => persistSnapshot();
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        persistSnapshot();
+      }
+    };
+    window.addEventListener('pagehide', flushState);
+    window.addEventListener('beforeunload', flushState);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushState);
+      window.removeEventListener('beforeunload', flushState);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [persistSnapshot]);
+
+  // Persist user preferences when toggled
+  useEffect(() => {
+    persistSnapshot();
+  }, [playbackRate, spoilerMode, tutorStyle, interactionMode]);
+
+  // Auto-open Upload Modal and resume any interrupted MP3 transcription on refresh/reopen
+  useEffect(() => {
+    const pending = loadPendingTranscribeJob();
+    if (pending) {
+      setUploadInitialMode('create');
+      setAutoResumePendingTx(true);
+      setIsUploadOpen(true);
+    }
+  }, []);
+
+  // Check whether backend already has a server-mounted Gemini secret
+  useEffect(() => {
+    void fetch('/api/health')
+      .then((r) => r.json())
+      .then((data) => {
+        if (typeof data?.serverAiConfigured === 'boolean') {
+          setServerAiConfigured(data.serverAiConfigured);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleSaveClientKey = (key: string) => {
+    setClientApiKey(key);
+    try {
+      window.localStorage.setItem(CLIENT_KEY_STORAGE, key);
+    } catch {
+      // ignore
+    }
+    showToast('Gemini API key saved on this device.');
+  };
+
+  const handleClearClientKey = () => {
+    setClientApiKey('');
+    try {
+      window.localStorage.removeItem(CLIENT_KEY_STORAGE);
+    } catch {
+      // ignore
+    }
+    showToast('API key removed from this device.');
+  };
+
+  useEffect(() => {
+    normalizeLocalhostForAuth();
+  }, []);
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstall(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+
+    const ua = window.navigator.userAgent || '';
+    const isIos = /iphone|ipad|ipod/i.test(ua);
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+    if (isIos && !isStandalone && !isIosInstallTipDismissed()) {
+      setShowIosInstallTip(true);
+    }
+
+    return () => window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+  }, []);
+
+  useEffect(() => {
+    void loadDemoLecture()
+      .then((demo) => {
+        setDemoLecture(demo);
+      })
+      .catch(() => {
+        showToast('Could not load demo lecture metadata.');
+      });
+
+    void listCachedAudioIds().then(setCachedAudioIds);
+  }, [showToast]);
+
+  // Auth state + strictly auth-gated Firestore realtime listeners
+  useEffect(() => {
+    if (!isFirebaseConfigured || !auth) {
+      setAuthResolved(true);
+      setLecturesHydrated(true);
+      return;
+    }
+
+    let unsubLectures: (() => void) | null = null;
+    let unsubThreads: (() => void) | null = null;
+
+    const unsubAuth = onAuthStateChanged(auth, (u) => {
+      unsubLectures?.();
+      unsubThreads?.();
+      unsubLectures = null;
+      unsubThreads = null;
+      setUser(u);
+      setAuthResolved(true);
+
+      if (!u) {
+        setUserLectures([]);
+        setUserThreads([]);
+        setLecturesHydrated(true);
+        return;
+      }
+
+      setAuthBanner(null);
+      unsubLectures = subscribeUserLectures(
+        u.uid,
+        (items) => {
+          setUserLectures(items);
+          setLecturesHydrated(true);
+        },
+        () => {
+          setLecturesHydrated(true);
+          showToast('Unable to sync lectures right now.');
+        }
+      );
+      unsubThreads = subscribeUserThreads(
+        u.uid,
+        (items) => setUserThreads(items),
+        () => showToast('Unable to sync Q&A markers right now.')
+      );
+    });
+
+    return () => {
+      unsubAuth();
+      unsubLectures?.();
+      unsubThreads?.();
+    };
+  }, [showToast]);
+
+  // Wait for Firestore hydration before falling back if last played lecture was a synced user lecture
+  const isWaitingForSavedLecture =
+    activeLectureId !== 'demo-attention-lecture' &&
+    (!authResolved || !lecturesHydrated) &&
+    !userLectures.some((l) => l.id === activeLectureId);
+
+  const activeLecture: LectureRecord | null = useMemo(() => {
+    if (isWaitingForSavedLecture) return null;
+    if (demoLecture && activeLectureId === demoLecture.id) return demoLecture;
+    const found = userLectures.find((l) => l.id === activeLectureId);
+    return found || demoLecture;
+  }, [activeLectureId, demoLecture, userLectures, isWaitingForSavedLecture]);
+
+  // If saved user lecture no longer exists after hydration, gracefully point to demo
+  useEffect(() => {
+    if (
+      authResolved &&
+      lecturesHydrated &&
+      activeLectureId !== 'demo-attention-lecture' &&
+      !userLectures.some((l) => l.id === activeLectureId)
+    ) {
+      setActiveLectureId('demo-attention-lecture');
+    }
+  }, [authResolved, lecturesHydrated, activeLectureId, userLectures]);
+
+  const lectureThreads = useMemo(() => {
+    if (!activeLecture) return [];
+    return userThreads.filter((t) => t.lectureId === activeLecture.id);
+  }, [userThreads, activeLecture]);
+
+  const activeSavedThread = useMemo(() => {
+    if (!activeThreadId) return null;
+    return lectureThreads.find((t) => t.id === activeThreadId) || null;
+  }, [activeThreadId, lectureThreads]);
+
+  const activeMessages = activeSavedThread ? activeSavedThread.messages : draftMessages;
+
+  const currentSentenceIndex = useMemo(() => {
+    if (!activeLecture) return 0;
+    return findActiveSentenceIndex(activeLecture.sentences, currentTimeSec);
+  }, [activeLecture, currentTimeSec]);
+
+  // Hydrate <audio> source & exact saved resume position whenever activeLecture changes
+  useEffect(() => {
+    let cancelled = false;
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+
+    if (!activeLecture) return;
+
+    setIsPlaying(false);
+    setDurationSec(activeLecture.durationSec || 0);
+    setActiveThreadId(null);
+    setDraftMessages([]);
+    setDraftAnchor(null);
+    setIsInterruptOpen(false);
+    setResumePromptSec(null);
+
+    const localPos = positionsMapRef.current[activeLecture.id] || 0;
+    const remotePos = activeLecture.lastPositionSec || 0;
+    const initialRestore = pendingRestoreRef.current;
+    const isInitialMatch = initialRestore && initialRestore.lectureId === activeLecture.id;
+    const targetSec = isInitialMatch
+      ? Math.max(initialRestore.targetTimeSec, remotePos)
+      : localPos > 0
+        ? localPos
+        : remotePos;
+
+    if (!isInitialMatch) {
+      pendingRestoreRef.current = {
+        lectureId: activeLecture.id,
+        targetTimeSec: targetSec,
+        shouldAutoPlay: false,
+      };
+    } else {
+      pendingRestoreRef.current = {
+        lectureId: activeLecture.id,
+        targetTimeSec: targetSec,
+        shouldAutoPlay: initialRestore.shouldAutoPlay,
+      };
+    }
+
+    setCurrentTimeSec(targetSec);
+
+    if (activeLecture.isDemo && activeLecture.demoAudioUrl) {
+      setAudioSrc(activeLecture.demoAudioUrl);
+      return;
+    }
+
+    void getAudioBlob(activeLecture.id).then((blob) => {
+      if (cancelled) return;
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        objectUrlRef.current = url;
+        setAudioSrc(url);
+      } else {
+        setAudioSrc('');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLecture?.id, cachedAudioIds]);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, audioSrc]);
+
+  // Mobile Lock-Screen Media Session API integration
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !activeLecture) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: activeLecture.title,
+        artist: activeLecture.speaker || 'Lectura',
+        album: 'Lectura Audio Studio',
+        artwork: [
+          { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+          { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+        ],
+      });
+      navigator.mediaSession.setActionHandler('play', () => {
+        void audioRef.current?.play();
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        audioRef.current?.pause();
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', () => {
+        if (audioRef.current) {
+          audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - 10);
+        }
+      });
+      navigator.mediaSession.setActionHandler('seekforward', () => {
+        if (audioRef.current) {
+          audioRef.current.currentTime = Math.min(durationSec || 0, audioRef.current.currentTime + 10);
+        }
+      });
+    } catch {
+      // ignore on unsupported browsers
+    }
+  }, [activeLecture, durationSec]);
+
+  const pauseLecture = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio && !audio.paused) {
+      audio.pause();
+    }
+    setIsPlaying(false);
+    persistSnapshot({ wasPlaying: false });
+  }, [persistSnapshot]);
+
+  const resumeLecture = useCallback(() => {
+    const audio = audioRef.current;
+    setIsInterruptOpen(false);
+    setResumePromptSec(null);
+    setMobileView('transcript');
+    if (audio && audioSrc) {
+      void audio.play().catch(() => {
+        showToast('Tap Play to resume audio playback.');
+      });
+    }
+  }, [audioSrc, showToast]);
+
+  const togglePlay = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio || !audioSrc) return;
+    setResumePromptSec(null);
+    if (audio.paused) {
+      setIsInterruptOpen(false);
+      void audio.play().catch(() => showToast('Tap again to play audio.'));
+    } else {
+      audio.pause();
+    }
+  }, [audioSrc, showToast]);
+
+  const seekTo = useCallback(
+    (timeSec: number) => {
+      const clamped = Math.max(0, Math.min(durationSec || timeSec, timeSec));
+      setCurrentTimeSec(clamped);
+      if (audioRef.current) {
+        audioRef.current.currentTime = clamped;
+      }
+      persistSnapshot({ currentTimeSec: clamped });
+    },
+    [durationSec, persistSnapshot]
+  );
+
+  const skipBy = useCallback(
+    (delta: number) => {
+      seekTo(currentTimeSec + delta);
+    },
+    [currentTimeSec, seekTo]
+  );
+
+  const cycleRate = useCallback(() => {
+    setPlaybackRate((prev) => {
+      const idx = SPEED_OPTIONS.indexOf(prev);
+      return SPEED_OPTIONS[(idx + 1) % SPEED_OPTIONS.length];
+    });
+  }, []);
+
+  const handlePauseAndAsk = useCallback(
+    (overrideSentence?: TranscriptSentence) => {
+      pauseLecture();
+      if (overrideSentence) {
+        seekTo(overrideSentence.start);
+      }
+      const targetIdx = overrideSentence ? overrideSentence.index : currentSentenceIndex;
+      const targetTime = overrideSentence ? overrideSentence.start : currentTimeSec;
+      const targetSentence = activeLecture?.sentences[targetIdx];
+
+      if (
+        activeSavedThread &&
+        Math.abs(activeSavedThread.anchorSentenceIndex - targetIdx) > 1
+      ) {
+        setActiveThreadId(null);
+        setDraftMessages([]);
+      }
+      setDraftAnchor({
+        timeSec: targetTime,
+        sentenceIndex: targetIdx,
+        text: targetSentence?.text || '',
+      });
+      setIsInterruptOpen(true);
+      setMobileView('tutor');
+      if (interactionMode === 'live') {
+        setLiveAutoStartNonce((n) => n + 1);
+      }
+    },
+    [pauseLecture, seekTo, currentSentenceIndex, currentTimeSec, activeLecture, activeSavedThread, interactionMode]
+  );
+
+  // Desktop keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (isLibraryOpen || isUploadOpen) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        handlePauseAndAsk();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [togglePlay, handlePauseAndAsk, isLibraryOpen, isUploadOpen]);
+
+  const handleSignIn = useCallback(async (): Promise<User | null> => {
+    if (isEmbeddedIframe()) {
+      setAuthBanner({
+        message: 'Google Sign-In works best in a full browser window.',
+        showStandaloneLink: true,
+      });
+    }
+    const res = await signInWithGoogle();
+    if (res.user) {
+      setAuthBanner(null);
+      showToast(`Signed in as ${res.user.displayName || res.user.email}`);
+      return res.user;
+    }
+    if (res.needsStandaloneBrowser || res.errorMessage) {
+      setAuthBanner({
+        message: res.errorMessage || 'Unable to complete sign-in here.',
+        showStandaloneLink: Boolean(res.needsStandaloneBrowser),
+      });
+    }
+    return null;
+  }, [showToast]);
+
+  const handleSignOut = async () => {
+    await signOutUser();
+    setActiveLectureId('demo-attention-lecture');
+    setActiveThreadId(null);
+    setDraftMessages([]);
+    persistSnapshot({ lectureId: 'demo-attention-lecture', currentTimeSec: 0, wasPlaying: false });
+    showToast('Signed out.');
+  };
+
+  const handleAppendMessages = async (newMsgs: QaMessage[], mode: InteractionMode) => {
+    if (!activeLecture) return;
+    const combined = [...activeMessages, ...newMsgs];
+    const currentUser = auth?.currentUser;
+
+    if (currentUser) {
+      const isNew = !activeSavedThread;
+      const threadId = activeSavedThread?.id || `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const anchorTime = activeSavedThread
+        ? activeSavedThread.anchorTimeSec
+        : draftAnchor?.timeSec ?? currentTimeSec;
+      const anchorIdx = activeSavedThread
+        ? activeSavedThread.anchorSentenceIndex
+        : draftAnchor?.sentenceIndex ?? currentSentenceIndex;
+      const anchorText = activeSavedThread
+        ? activeSavedThread.anchorSentenceText
+        : draftAnchor?.text || activeLecture.sentences[anchorIdx]?.text || '';
+      const firstUserMsg = combined.find((m) => m.role === 'user');
+      const title =
+        activeSavedThread?.title ||
+        (firstUserMsg?.text || 'Voice Question').slice(0, 120);
+
+      setActiveThreadId(threadId);
+      setDraftMessages(combined);
+
+      await saveQaThreadDoc(
+        currentUser.uid,
+        {
+          id: threadId,
+          lectureId: activeLecture.id,
+          anchorTimeSec: anchorTime,
+          anchorSentenceIndex: anchorIdx,
+          anchorSentenceText: anchorText,
+          title,
+          spoilerMode,
+          tutorStyle,
+          interactionMode: mode,
+          messages: combined,
+        },
+        isNew
+      );
+    } else {
+      setDraftMessages(combined);
+      if (!draftAnchor) {
+        setDraftAnchor({
+          timeSec: currentTimeSec,
+          sentenceIndex: currentSentenceIndex,
+          text: activeLecture.sentences[currentSentenceIndex]?.text || '',
+        });
+      }
+    }
+  };
+
+  const handleSaveCurrentThread = async () => {
+    if (!activeLecture || draftMessages.length === 0) return;
+    let currentUser = auth?.currentUser || null;
+    if (!currentUser) {
+      currentUser = await handleSignIn();
+      if (!currentUser) return;
+    }
+
+    const threadId = `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const anchorTime = draftAnchor?.timeSec ?? currentTimeSec;
+    const anchorIdx = draftAnchor?.sentenceIndex ?? currentSentenceIndex;
+    const anchorText = draftAnchor?.text || activeLecture.sentences[anchorIdx]?.text || '';
+    const firstUserMsg = draftMessages.find((m) => m.role === 'user');
+    const title = (firstUserMsg?.text || 'Lecture Q&A').slice(0, 120);
+
+    await saveQaThreadDoc(
+      currentUser.uid,
+      {
+        id: threadId,
+        lectureId: activeLecture.id,
+        anchorTimeSec: anchorTime,
+        anchorSentenceIndex: anchorIdx,
+        anchorSentenceText: anchorText,
+        title,
+        spoilerMode,
+        tutorStyle,
+        interactionMode,
+        messages: draftMessages,
+      },
+      true
+    );
+    setActiveThreadId(threadId);
+    showToast('Q&A marker saved to your timeline!');
+  };
+
+  const handleSaveUploadedLecture = async (payload: {
+    audioFile: File;
+    title: string;
+    speaker: string;
+    description: string;
+    durationSec: number;
+    sentences: TranscriptSentence[];
+  }) => {
+    let currentUser = auth?.currentUser || null;
+    if (!currentUser) {
+      currentUser = await handleSignIn();
+      if (!currentUser) {
+        throw new Error('Sign in with Google to save lectures to your synced library.');
+      }
+    }
+
+    const lectureId = `lec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    await saveAudioBlob(lectureId, payload.audioFile);
+    await createLectureDoc(currentUser.uid, {
+      id: lectureId,
+      title: payload.title,
+      speaker: payload.speaker,
+      description: payload.description,
+      audioFileName: payload.audioFile.name,
+      durationSec: payload.durationSec,
+      sentences: payload.sentences,
+    });
+
+    const refreshedCache = await listCachedAudioIds();
+    setCachedAudioIds(refreshedCache);
+    setActiveLectureId(lectureId);
+    persistSnapshot({ lectureId, currentTimeSec: 0, wasPlaying: false });
+    setMobileView('transcript');
+    showToast('Lecture saved and ready to play!');
+  };
+
+  const handleAttachLocalAudio = async (lectureId: string, file: File) => {
+    await saveAudioBlob(lectureId, file);
+    const refreshed = await listCachedAudioIds();
+    setCachedAudioIds(refreshed);
+    showToast('MP3 attached to this device!');
+  };
+
+  const resolveAudioBlob = useCallback(async (lecture: LectureRecord): Promise<Blob | null> => {
+    if (lecture.isDemo && lecture.demoAudioUrl) {
+      const resp = await fetch(lecture.demoAudioUrl);
+      if (!resp.ok) return null;
+      return await resp.blob();
+    }
+    return await getAudioBlob(lecture.id);
+  }, []);
+
+  const handleImportBundle = async (bundle: UnpackedBundle) => {
+    let currentUser = auth?.currentUser || null;
+    if (!currentUser) {
+      currentUser = await handleSignIn();
+      if (!currentUser) {
+        throw new Error('Sign in with Google to import this lecture bundle.');
+      }
+    }
+
+    const src = bundle.manifest.lecture;
+    const existingSynced = userLectures.find((l) => l.id === src.id);
+
+    if (existingSynced) {
+      if (bundle.audioFile) {
+        await saveAudioBlob(existingSynced.id, bundle.audioFile);
+        const refreshed = await listCachedAudioIds();
+        setCachedAudioIds(refreshed);
+      }
+      setActiveLectureId(existingSynced.id);
+      persistSnapshot({ lectureId: existingSynced.id });
+      setMobileView('transcript');
+      showToast(
+        bundle.audioFile
+          ? 'Attached MP3 audio to your synced lecture!'
+          : 'Opened your synced lecture!'
+      );
+      return;
+    }
+
+    const lectureId = `lec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    if (bundle.audioFile) {
+      await saveAudioBlob(lectureId, bundle.audioFile);
+    }
+
+    await createLectureDoc(currentUser.uid, {
+      id: lectureId,
+      title: src.title || 'Imported Lecture',
+      speaker: src.speaker || '',
+      description: src.description || '',
+      audioFileName: src.audioFileName || bundle.audioFile?.name || 'lecture.mp3',
+      durationSec: src.durationSec || 0,
+      sentences: src.sentences,
+    });
+
+    const importedThreads = Array.isArray(bundle.manifest.threads) ? bundle.manifest.threads : [];
+    for (let i = 0; i < importedThreads.length; i++) {
+      const t = importedThreads[i];
+      if (!t || !Array.isArray(t.messages) || t.messages.length === 0) continue;
+      const newThreadId = `qa-${Date.now() + i}-${Math.random().toString(36).slice(2, 6)}`;
+      await saveQaThreadDoc(
+        currentUser.uid,
+        {
+          id: newThreadId,
+          lectureId,
+          anchorTimeSec: Number(t.anchorTimeSec || 0),
+          anchorSentenceIndex: Number(t.anchorSentenceIndex || 0),
+          anchorSentenceText: String(t.anchorSentenceText || ''),
+          title: String(t.title || 'Q&A Bookmark'),
+          spoilerMode: t.spoilerMode === 'full-context' ? 'full-context' : 'no-spoilers',
+          tutorStyle:
+            t.tutorStyle === 'socratic' || t.tutorStyle === 'deep-dive' ? t.tutorStyle : 'concise',
+          interactionMode: t.interactionMode === 'live' ? 'live' : 'chat',
+          messages: t.messages,
+        },
+        true
+      );
+    }
+
+    const refreshedCache = await listCachedAudioIds();
+    setCachedAudioIds(refreshedCache);
+    setActiveLectureId(lectureId);
+    persistSnapshot({ lectureId, currentTimeSec: src.lastPositionSec || 0, wasPlaying: false });
+    setMobileView('transcript');
+    showToast(
+      bundle.audioFile
+        ? `Imported "${src.title}" with MP3 & transcript!`
+        : `Imported "${src.title}" transcript!`
+    );
+  };
+
+  const handleDeleteLecture = async (lectureId: string) => {
+    await deleteLectureDoc(lectureId);
+    await deleteAudioBlob(lectureId);
+    delete positionsMapRef.current[lectureId];
+    const refreshed = await listCachedAudioIds();
+    setCachedAudioIds(refreshed);
+    if (activeLectureId === lectureId) {
+      setActiveLectureId('demo-attention-lecture');
+      persistSnapshot({ lectureId: 'demo-attention-lecture', currentTimeSec: 0, wasPlaying: false });
+    }
+    showToast('Lecture removed.');
+  };
+
+  const handleDeleteThread = async (threadId: string) => {
+    await deleteQaThreadDoc(threadId);
+    if (activeThreadId === threadId) {
+      setActiveThreadId(null);
+      setDraftMessages([]);
+    }
+    showToast('Q&A marker removed.');
+  };
+
+  const handleSelectThread = (thread: QaThreadRecord) => {
+    pauseLecture();
+    seekTo(thread.anchorTimeSec);
+    setActiveThreadId(thread.id);
+    setDraftMessages(thread.messages);
+    setSpoilerMode(thread.spoilerMode);
+    setTutorStyle(thread.tutorStyle);
+    setIsInterruptOpen(true);
+    setMobileView('tutor');
+  };
+
+  const handleInstallPwa = async () => {
+    if (!deferredInstall) return;
+    await deferredInstall.prompt();
+    const choice = await deferredInstall.userChoice;
+    if (choice.outcome === 'accepted') {
+      setDeferredInstall(null);
+      showToast('Lectura installed!');
+    }
+  };
+
+  const handleSelectLecture = (lec: LectureRecord) => {
+    // Save current lecture position before switching
+    persistSnapshot({ wasPlaying: false });
+    setActiveLectureId(lec.id);
+    const savedPos = positionsMapRef.current[lec.id] ?? lec.lastPositionSec ?? 0;
+    persistSnapshot({ lectureId: lec.id, currentTimeSec: savedPos, wasPlaying: false });
+    setMobileView('transcript');
+  };
+
+  return (
+    <div className="app-shell">
+      <audio
+        ref={audioRef}
+        src={audioSrc || undefined}
+        playsInline
+        preload="metadata"
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget;
+          if (Number.isFinite(el.duration) && el.duration > 0) {
+            setDurationSec(el.duration);
+          }
+
+          const restore = pendingRestoreRef.current;
+          if (restore && activeLecture && restore.lectureId === activeLecture.id) {
+            pendingRestoreRef.current = null;
+            const safeMax = Number.isFinite(el.duration) && el.duration > 0 ? Math.max(0, el.duration - 0.5) : restore.targetTimeSec;
+            const target = Math.min(restore.targetTimeSec, safeMax);
+            if (target > 0.5) {
+              el.currentTime = target;
+              setCurrentTimeSec(target);
+            }
+            if (restore.shouldAutoPlay && target < safeMax) {
+              void el.play().catch(() => {
+                // Mobile browsers require a user tap to resume audio after cold reopen — surface 1-tap resume chip
+                setResumePromptSec(target);
+              });
+            } else if (target > 2) {
+              setResumePromptSec(target);
+            }
+          }
+        }}
+        onTimeUpdate={(e) => {
+          const t = e.currentTarget.currentTime;
+          setCurrentTimeSec(t);
+
+          // Persist local playback timestamp every ~1 second so refresh resumes smoothly
+          const now = Date.now();
+          if (now - lastLocalPersistRef.current > 1000) {
+            lastLocalPersistRef.current = now;
+            persistSnapshot({ currentTimeSec: t });
+          }
+
+          // Periodically sync listening progress to Firestore for user-owned lectures
+          if (
+            user &&
+            activeLecture &&
+            !activeLecture.isDemo &&
+            Math.abs(t - lastSavedProgressRef.current) > 6
+          ) {
+            lastSavedProgressRef.current = t;
+            const idx = findActiveSentenceIndex(activeLecture.sentences, t);
+            void updateLectureProgress(activeLecture.id, t, idx).catch(() => {});
+          }
+        }}
+        onPlay={() => {
+          setIsPlaying(true);
+          setResumePromptSec(null);
+          persistSnapshot({ wasPlaying: true });
+        }}
+        onPause={() => {
+          setIsPlaying(false);
+          const t = audioRef.current?.currentTime ?? currentTimeSec;
+          persistSnapshot({ currentTimeSec: t, wasPlaying: false });
+          if (user && activeLecture && !activeLecture.isDemo) {
+            lastSavedProgressRef.current = t;
+            const idx = findActiveSentenceIndex(activeLecture.sentences, t);
+            void updateLectureProgress(activeLecture.id, t, idx).catch(() => {});
+          }
+        }}
+        onEnded={() => {
+          setIsPlaying(false);
+          persistSnapshot({ wasPlaying: false });
+        }}
+      />
+
+      <Header
+        lectureTitle={activeLecture?.title || (isWaitingForSavedLecture ? 'Resuming lecture...' : 'Loading...')}
+        user={user}
+        onOpenLibrary={() => setIsLibraryOpen(true)}
+        onOpenUpload={() => {
+          setAutoResumePendingTx(false);
+          setUploadInitialMode('create');
+          setIsUploadOpen(true);
+        }}
+        onSignIn={() => void handleSignIn()}
+        onSignOut={() => void handleSignOut()}
+        canInstallPwa={Boolean(deferredInstall)}
+        onInstallPwa={() => void handleInstallPwa()}
+        showKeyButton={!serverAiConfigured}
+        hasClientApiKey={Boolean(clientApiKey)}
+        onOpenApiKey={() => setIsApiKeyOpen(true)}
+      />
+
+      {authBanner && (
+        <div className="notice-banner" role="alert">
+          <span>
+            {authBanner.message}{' '}
+            {authBanner.showStandaloneLink && (
+              <a href={getStandaloneAuthUrl()} target="_blank" rel="noopener noreferrer">
+                Open in Browser to Sign In
+              </a>
+            )}
+          </span>
+          <button type="button" onClick={() => setAuthBanner(null)} aria-label="Dismiss notice">
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {showIosInstallTip && !authBanner && (
+        <div className="notice-banner">
+          <span>
+            Add Lectura to Home Screen: tap <strong>Share</strong> → <strong>Add to Home Screen</strong>.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              dismissIosInstallTip();
+              setShowIosInstallTip(false);
+            }}
+            aria-label="Dismiss install tip"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {/* Clean Mobile Two-Tab Switcher */}
+      <nav className="mobile-tabs" aria-label="Workspace sections">
+        <div className="mobile-tabs-pill">
+          <button
+            id="btn-mobile-tab-lecture"
+            type="button"
+            className={`mobile-tab-btn ${mobileView === 'transcript' ? 'active' : ''}`}
+            onClick={() => setMobileView('transcript')}
+          >
+            <BookOpen size={15} />
+            <span>Lecture</span>
+          </button>
+          <button
+            id="btn-mobile-tab-tutor"
+            type="button"
+            className={`mobile-tab-btn ${mobileView === 'tutor' ? 'active' : ''}`}
+            onClick={() => setMobileView('tutor')}
+          >
+            <Sparkles size={15} />
+            <span>AI Tutor</span>
+            {lectureThreads.length > 0 && <span className="tab-count">{lectureThreads.length}</span>}
+          </button>
+        </div>
+      </nav>
+
+      {/* Main Split Workspace */}
+      <main className="workspace-grid" data-mobile-view={mobileView}>
+        {/* Left: Lecture Player & Synced Transcript */}
+        <section className="lecture-column">
+          {isWaitingForSavedLecture ? (
+            <div className="empty-tutor-state" style={{ padding: 32 }}>
+              <p className="empty-tutor-title">Resuming your last lecture...</p>
+              <p className="empty-tutor-sub">Restoring synced transcript and local audio position.</p>
+            </div>
+          ) : activeLecture ? (
+            <>
+              <div className="lecture-meta-header">
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <h1 className="lecture-title">{activeLecture.title}</h1>
+                  <div className="lecture-submeta">
+                    {activeLecture.speaker && <span className="lecture-speaker-text">{activeLecture.speaker}</span>}
+                    <span className="mono-badge">
+                      S#{activeLecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0}/{activeLecture.sentences.length}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  id="btn-export-lecture"
+                  type="button"
+                  className="btn btn-secondary btn-sm header-icon-mobile"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => setExportLectureTarget(activeLecture)}
+                  aria-label="Export lecture"
+                  title="Export MP3 & transcript bundle to send to another device"
+                >
+                  <Share2 size={14} />
+                  <span className="hide-mobile">Export</span>
+                </button>
+              </div>
+
+              {/* Desktop resume chip when restored from previous session */}
+              {resumePromptSec !== null && !isPlaying && Boolean(audioSrc) && (
+                <div className="desktop-resume-bar">
+                  <span>
+                    Resumed at <strong>{formatTime(resumePromptSec)}</strong> (Sentence #{currentSentenceIndex + 1})
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-teal btn-sm"
+                    onClick={resumeLecture}
+                  >
+                    <Play size={13} />
+                    <span>Continue Playing</span>
+                  </button>
+                </div>
+              )}
+
+              {!audioSrc && !activeLecture.isDemo && (
+                <div className="audio-missing-bar">
+                  <span>
+                    Transcript synced. Attach <strong>{activeLecture.audioFileName || 'your MP3'}</strong> or import your <strong>.lectura.zip</strong> bundle on this device.
+                  </span>
+                  <input
+                    ref={attachMissingInputRef}
+                    type="file"
+                    accept="audio/*,.mp3,.wav,.m4a,.ogg"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) void handleAttachLocalAudio(activeLecture.id, f);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => attachMissingInputRef.current?.click()}
+                  >
+                    <Upload size={14} />
+                    <span>Attach MP3</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Desktop Player Card (hidden on mobile where unified MobilePlayerDock takes over) */}
+              <div className="desktop-player-wrap">
+                <AudioPlayer
+                  isPlaying={isPlaying}
+                  hasAudio={Boolean(audioSrc)}
+                  currentTimeSec={currentTimeSec}
+                  durationSec={durationSec || activeLecture.durationSec}
+                  playbackRate={playbackRate}
+                  currentSentenceIndex={currentSentenceIndex}
+                  totalSentences={activeLecture.sentences.length}
+                  threads={lectureThreads}
+                  activeThreadId={activeThreadId}
+                  isLiveActive={isLiveActive}
+                  onTogglePlay={togglePlay}
+                  onSeek={seekTo}
+                  onSkip={skipBy}
+                  onCycleRate={cycleRate}
+                  onPauseAndAsk={() => handlePauseAndAsk()}
+                  onSelectThreadPin={handleSelectThread}
+                />
+              </div>
+
+              <TranscriptView
+                sentences={activeLecture.sentences}
+                currentSentenceIndex={currentSentenceIndex}
+                isPlaying={isPlaying}
+                spoilerMode={spoilerMode}
+                threads={lectureThreads}
+                onSeekToSentence={(sentence) => seekTo(sentence.start)}
+                onAskAboutSentence={(sentence) => handlePauseAndAsk(sentence)}
+                onOpenSentenceThread={handleSelectThread}
+              />
+            </>
+          ) : null}
+        </section>
+
+        {/* Right: Context-Aware AI Tutor */}
+        {activeLecture && (
+          <TutorPanel
+            lecture={activeLecture}
+            currentTimeSec={currentTimeSec}
+            currentSentenceIndex={currentSentenceIndex}
+            isLecturePlaying={isPlaying}
+            isSignedIn={Boolean(user)}
+            serverAiConfigured={serverAiConfigured}
+            clientApiKey={clientApiKey}
+            onOpenApiKey={() => setIsApiKeyOpen(true)}
+            spoilerMode={spoilerMode}
+            tutorStyle={tutorStyle}
+            interactionMode={interactionMode}
+            activeMessages={activeMessages}
+            activeThreadId={activeThreadId}
+            activeThreadSaved={Boolean(activeSavedThread)}
+            threads={lectureThreads}
+            isInterruptOpen={isInterruptOpen}
+            liveAutoStartNonce={liveAutoStartNonce}
+            onSpoilerModeChange={setSpoilerMode}
+            onTutorStyleChange={setTutorStyle}
+            onInteractionModeChange={setInteractionMode}
+            onLiveActiveChange={setIsLiveActive}
+            onPauseLecture={pauseLecture}
+            onResumeLecture={resumeLecture}
+            onAppendMessages={handleAppendMessages}
+            onSaveCurrentThread={handleSaveCurrentThread}
+            onStartFreshThread={() => {
+              setActiveThreadId(null);
+              setDraftMessages([]);
+              setDraftAnchor({
+                timeSec: currentTimeSec,
+                sentenceIndex: currentSentenceIndex,
+                text: activeLecture.sentences[currentSentenceIndex]?.text || '',
+              });
+            }}
+            onSelectThread={handleSelectThread}
+            onDeleteThread={handleDeleteThread}
+            onNotify={showToast}
+          />
+        )}
+      </main>
+
+      {/* Unified Mobile Bottom Audio Player Dock (replaces desktop player card on mobile — zero duplicate players) */}
+      {mobileView === 'transcript' && activeLecture && (
+        <MobilePlayerDock
+          isPlaying={isPlaying}
+          hasAudio={Boolean(audioSrc)}
+          currentTimeSec={currentTimeSec}
+          durationSec={durationSec || activeLecture.durationSec}
+          playbackRate={playbackRate}
+          threads={lectureThreads}
+          activeThreadId={activeThreadId}
+          isLiveActive={isLiveActive}
+          resumePromptSec={resumePromptSec}
+          onTogglePlay={togglePlay}
+          onSeek={seekTo}
+          onSkip={skipBy}
+          onCycleRate={cycleRate}
+          onPauseAndAsk={() => handlePauseAndAsk()}
+          onSelectThreadPin={handleSelectThread}
+          onResumeFromSaved={resumeLecture}
+        />
+      )}
+
+      <LibraryModal
+        isOpen={isLibraryOpen}
+        demoLecture={demoLecture}
+        userLectures={userLectures}
+        activeLectureId={activeLecture?.id || ''}
+        cachedAudioIds={cachedAudioIds}
+        isSignedIn={Boolean(user)}
+        onClose={() => setIsLibraryOpen(false)}
+        onSelectLecture={handleSelectLecture}
+        onExportLecture={(lec) => setExportLectureTarget(lec)}
+        onDeleteLecture={handleDeleteLecture}
+        onAttachLocalAudio={handleAttachLocalAudio}
+        onOpenUpload={(mode = 'create') => {
+          setAutoResumePendingTx(false);
+          setUploadInitialMode(mode);
+          setIsUploadOpen(true);
+        }}
+        onSignIn={() => void handleSignIn()}
+      />
+
+      <UploadModal
+        isOpen={isUploadOpen}
+        initialMode={uploadInitialMode}
+        autoResumePending={autoResumePendingTx}
+        isSignedIn={Boolean(user)}
+        serverAiConfigured={serverAiConfigured}
+        clientApiKey={clientApiKey}
+        onOpenApiKey={() => setIsApiKeyOpen(true)}
+        onClose={() => {
+          setAutoResumePendingTx(false);
+          setIsUploadOpen(false);
+        }}
+        onSaveLecture={handleSaveUploadedLecture}
+        onImportBundle={handleImportBundle}
+      />
+
+      <ExportModal
+        isOpen={Boolean(exportLectureTarget)}
+        lecture={exportLectureTarget}
+        threads={
+          exportLectureTarget
+            ? userThreads.filter((t) => t.lectureId === exportLectureTarget.id)
+            : []
+        }
+        resolveAudioBlob={resolveAudioBlob}
+        onClose={() => setExportLectureTarget(null)}
+        onNotify={showToast}
+      />
+
+      <ApiKeyModal
+        isOpen={isApiKeyOpen}
+        currentKey={clientApiKey}
+        serverAiConfigured={serverAiConfigured}
+        onClose={() => setIsApiKeyOpen(false)}
+        onSaveKey={handleSaveClientKey}
+        onClearKey={handleClearClientKey}
+      />
+
+      {toast && (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

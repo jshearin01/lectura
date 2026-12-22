@@ -1,0 +1,143 @@
+import React from 'react';
+import type { User } from 'firebase/auth';
+import { BookOpen, ChevronDown, Download, KeyRound, LogOut, Plus, User as UserIcon } from 'lucide-react';
+
+interface HeaderProps {
+  lectureTitle: string;
+  user: User | null;
+  onOpenLibrary: () => void;
+  onOpenUpload: () => void;
+  onSignIn: () => void;
+  onSignOut: () => void;
+  canInstallPwa: boolean;
+  onInstallPwa: () => void;
+  showKeyButton: boolean;
+  hasClientApiKey: boolean;
+  onOpenApiKey: () => void;
+}
+
+export const Header: React.FC<HeaderProps> = ({
+  lectureTitle,
+  user,
+  onOpenLibrary,
+  onOpenUpload,
+  onSignIn,
+  onSignOut,
+  canInstallPwa,
+  onInstallPwa,
+  showKeyButton,
+  hasClientApiKey,
+  onOpenApiKey,
+}) => {
+  return (
+    <header className="top-header">
+      <div className="header-left">
+        <div className="brand-mark" aria-label="Lectura">
+          <div className="brand-icon" aria-hidden="true">
+            <div className="brand-bars">
+              <span />
+              <span />
+              <span />
+              <span />
+            </div>
+          </div>
+          <span className="brand-name">Lectura</span>
+        </div>
+
+        <span className="header-divider" aria-hidden="true" />
+
+        <button
+          id="btn-open-library"
+          type="button"
+          className="lecture-picker-btn"
+          onClick={onOpenLibrary}
+          title="Switch lecture or open library"
+        >
+          <BookOpen size={15} style={{ flexShrink: 0, color: 'var(--accent)' }} />
+          <span className="lecture-picker-title">{lectureTitle}</span>
+          <ChevronDown size={14} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+        </button>
+      </div>
+
+      <div className="header-right">
+        {canInstallPwa && (
+          <button
+            id="btn-install-pwa"
+            type="button"
+            className="btn btn-secondary btn-sm hide-mobile"
+            onClick={onInstallPwa}
+            title="Install Lectura on your device"
+          >
+            <Download size={14} />
+            <span>Install</span>
+          </button>
+        )}
+
+        {showKeyButton && (
+          <button
+            id="btn-open-api-key"
+            type="button"
+            className={`btn btn-sm header-icon-mobile ${hasClientApiKey ? 'btn-secondary' : 'btn-teal'}`}
+            onClick={onOpenApiKey}
+            aria-label={hasClientApiKey ? 'Manage Gemini API key' : 'Set Gemini API key'}
+            title={hasClientApiKey ? 'Manage Gemini API key on this device' : 'Add Gemini API key to activate AI voice tutor'}
+          >
+            <KeyRound size={15} />
+            <span className="hide-mobile">{hasClientApiKey ? 'AI Key Set' : 'Set AI Key'}</span>
+          </button>
+        )}
+
+        <button
+          id="btn-open-upload"
+          type="button"
+          className="btn btn-secondary btn-sm header-icon-mobile"
+          onClick={onOpenUpload}
+          aria-label="Upload or import lecture"
+          title="Upload MP3 or import a .lectura.zip bundle"
+        >
+          <Plus size={16} />
+          <span className="hide-mobile">Upload / Import</span>
+        </button>
+
+        {user ? (
+          <div className="user-pill">
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={user.displayName || 'Account'}
+                className="user-avatar"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <span className="user-avatar">
+                {(user.displayName || user.email || 'U')[0].toUpperCase()}
+              </span>
+            )}
+            <span className="hide-mobile">{user.displayName?.split(' ')[0] || 'Synced'}</span>
+            <button
+              id="btn-sign-out"
+              type="button"
+              className="btn-ghost"
+              onClick={onSignOut}
+              title="Sign out"
+              aria-label="Sign out"
+              style={{ display: 'grid', placeItems: 'center', width: 26, height: 26, borderRadius: '50%' }}
+            >
+              <LogOut size={14} />
+            </button>
+          </div>
+        ) : (
+          <button
+            id="btn-sign-in"
+            type="button"
+            className="btn btn-primary btn-sm header-signin-btn"
+            onClick={onSignIn}
+          >
+            <UserIcon size={14} />
+            <span>Sign in</span>
+          </button>
+        )}
+      </div>
+    </header>
+  );
+};

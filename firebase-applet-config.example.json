@@ -1,0 +1,10 @@
+{
+  "apiKey": "YOUR_FIREBASE_WEB_API_KEY",
+  "appId": "1:000000000000:web:0000000000000000000000",
+  "authDomain": "your-project-id.firebaseapp.com",
+  "messagingSenderId": "000000000000",
+  "projectId": "your-project-id",
+  "storageBucket": "your-project-id.firebasestorage.app",
+  "firestoreDatabaseId": "lectura-db",
+  "version": "2"
+}

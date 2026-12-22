@@ -1,0 +1,172 @@
+{
+  "entities": {
+    "Lecture": {
+      "title": "Lecture",
+      "description": "A user-owned audio lecture with its timestamped transcript and playback bookmark state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the lecture owner.",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "description": "Lecture title.",
+          "maxLength": 200
+        },
+        "speaker": {
+          "type": "string",
+          "description": "Optional speaker or course attribution.",
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional short summary of the lecture.",
+          "maxLength": 1000
+        },
+        "audioFileName": {
+          "type": "string",
+          "description": "Original local MP3 or audio file name.",
+          "maxLength": 255
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Total duration of the audio recording in seconds."
+        },
+        "sentenceCount": {
+          "type": "integer",
+          "description": "Number of timestamped sentences in the transcript."
+        },
+        "transcriptJson": {
+          "type": "string",
+          "description": "JSON-serialized array of timestamped transcript sentences.",
+          "maxLength": 700000
+        },
+        "lastPositionSec": {
+          "type": "number",
+          "description": "Most recent playback timestamp in seconds."
+        },
+        "lastSentenceIndex": {
+          "type": "integer",
+          "description": "Zero-based index of the most recent active sentence."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when the lecture was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when the lecture was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "durationSec",
+        "sentenceCount",
+        "transcriptJson",
+        "lastPositionSec",
+        "lastSentenceIndex",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "QaThread": {
+      "title": "Q&A Thread",
+      "description": "A user-owned Q&A conversation pinned to a specific timestamp and sentence in a lecture.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the thread owner.",
+          "maxLength": 128
+        },
+        "lectureId": {
+          "type": "string",
+          "description": "ID of the lecture (or built-in demo ID) this thread belongs to.",
+          "maxLength": 128
+        },
+        "anchorTimeSec": {
+          "type": "number",
+          "description": "Playback position in seconds where the user paused to ask."
+        },
+        "anchorSentenceIndex": {
+          "type": "integer",
+          "description": "Zero-based transcript sentence index at the interrupt moment."
+        },
+        "anchorSentenceText": {
+          "type": "string",
+          "description": "Excerpt of the sentence playing when the user interrupted.",
+          "maxLength": 1000
+        },
+        "title": {
+          "type": "string",
+          "description": "Short summary label for this timeline marker.",
+          "maxLength": 200
+        },
+        "spoilerMode": {
+          "type": "string",
+          "description": "Spoiler setting used during the thread: no-spoilers or full-context.",
+          "pattern": "^(no-spoilers|full-context)$"
+        },
+        "tutorStyle": {
+          "type": "string",
+          "description": "Tutor persona style: concise, socratic, or deep-dive.",
+          "pattern": "^(concise|socratic|deep-dive)$"
+        },
+        "interactionMode": {
+          "type": "string",
+          "description": "Primary interaction mode used: live or chat.",
+          "pattern": "^(live|chat)$"
+        },
+        "messagesJson": {
+          "type": "string",
+          "description": "JSON-serialized array of user and assistant turns in the thread.",
+          "maxLength": 300000
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Total number of messages in the thread."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when the Q&A thread was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when the Q&A thread was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "lectureId",
+        "anchorTimeSec",
+        "anchorSentenceIndex",
+        "anchorSentenceText",
+        "title",
+        "spoilerMode",
+        "tutorStyle",
+        "interactionMode",
+        "messagesJson",
+        "messageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/lectures/{lectureId}": {
+      "schema": "Lecture",
+      "description": "User-owned lecture transcripts and playback bookmarks."
+    },
+    "/qaThreads/{threadId}": {
+      "schema": "QaThread",
+      "description": "User-owned Q&A conversation threads anchored to lecture timestamps."
+    }
+  }
+}

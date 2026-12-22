@@ -1,0 +1,229 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// 1. Collection lectures (ID: client-generated lec-*) -> fields:
+//    ownerId: string (required, immutable, 1..128)
+//    title: string (required, 1..200)
+//    speaker: string (required, 0..120)
+//    description: string (required, 0..1000)
+//    audioFileName: string (required, immutable, 0..255)
+//    durationSec: number (required, immutable, 0..43200)
+//    sentenceCount: int (required, immutable, 1..5000)
+//    transcriptJson: string (required, immutable, 2..700000)
+//    lastPositionSec: number (required, 0..43200)
+//    lastSentenceIndex: int (required, 0..5000)
+//    createdAt: timestamp (required, immutable)
+//    updatedAt: timestamp (required)
+//
+// 2. Collection qaThreads (ID: client-generated qa-*) -> fields:
+//    ownerId: string (required, immutable, 1..128)
+//    lectureId: string (required, immutable, 1..128; demo-attention-lecture or owned lecture)
+//    anchorTimeSec: number (required, immutable, 0..43200)
+//    anchorSentenceIndex: int (required, immutable, 0..5000)
+//    anchorSentenceText: string (required, immutable, 0..1000)
+//    title: string (required, 1..200)
+//    spoilerMode: string (required, 'no-spoilers' | 'full-context')
+//    tutorStyle: string (required, 'concise' | 'socratic' | 'deep-dive')
+//    interactionMode: string (required, 'live' | 'chat')
+//    messagesJson: string (required, 2..300000)
+//    messageCount: int (required, 0..500)
+//    createdAt: timestamp (required, immutable)
+//    updatedAt: timestamp (required)
+//
+// Access Matrix:
+// - /lectures/{lectureId}:
+//     get, list: authenticated owner (resource.data.ownerId == request.auth.uid)
+//     create: authenticated owner (request.resource.data.ownerId == request.auth.uid), full schema + server timestamps
+//     update: authenticated owner -> mutable fields: title, speaker, description, lastPositionSec, lastSentenceIndex, updatedAt
+//     delete: authenticated owner (resource.data.ownerId == request.auth.uid)
+// - /qaThreads/{threadId}:
+//     get, list: authenticated owner (resource.data.ownerId == request.auth.uid)
+//     create: authenticated owner (request.resource.data.ownerId == request.auth.uid) targeting built-in demo or owned lecture
+//     update: authenticated owner -> mutable fields: title, spoilerMode, tutorStyle, interactionMode, messagesJson, messageCount, updatedAt
+//     delete: authenticated owner (resource.data.ownerId == request.auth.uid)
+// - All other paths: denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidLecture(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'speaker',
+          'description',
+          'audioFileName',
+          'durationSec',
+          'sentenceCount',
+          'transcriptJson',
+          'lastPositionSec',
+          'lastSentenceIndex',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'speaker',
+          'description',
+          'audioFileName',
+          'durationSec',
+          'sentenceCount',
+          'transcriptJson',
+          'lastPositionSec',
+          'lastSentenceIndex',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.speaker is string && data.speaker.size() <= 120
+        && data.description is string && data.description.size() <= 1000
+        && data.audioFileName is string && data.audioFileName.size() <= 255
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 43200
+        && data.sentenceCount is int && data.sentenceCount >= 1 && data.sentenceCount <= 5000
+        && data.transcriptJson is string && data.transcriptJson.size() >= 2 && data.transcriptJson.size() <= 700000
+        && data.lastPositionSec is number && data.lastPositionSec >= 0 && data.lastPositionSec <= 43200
+        && data.lastSentenceIndex is int && data.lastSentenceIndex >= 0 && data.lastSentenceIndex <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isAuthorizedLectureTarget(lectureId) {
+      return lectureId == 'demo-attention-lecture'
+        || (
+          exists(/databases/$(database)/documents/lectures/$(lectureId))
+          && get(/databases/$(database)/documents/lectures/$(lectureId)).data.ownerId == request.auth.uid
+        );
+    }
+
+    function isValidQaThread(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'lectureId',
+          'anchorTimeSec',
+          'anchorSentenceIndex',
+          'anchorSentenceText',
+          'title',
+          'spoilerMode',
+          'tutorStyle',
+          'interactionMode',
+          'messagesJson',
+          'messageCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'lectureId',
+          'anchorTimeSec',
+          'anchorSentenceIndex',
+          'anchorSentenceText',
+          'title',
+          'spoilerMode',
+          'tutorStyle',
+          'interactionMode',
+          'messagesJson',
+          'messageCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.lectureId is string && data.lectureId.size() >= 1 && data.lectureId.size() <= 128
+        && data.anchorTimeSec is number && data.anchorTimeSec >= 0 && data.anchorTimeSec <= 43200
+        && data.anchorSentenceIndex is int && data.anchorSentenceIndex >= 0 && data.anchorSentenceIndex <= 5000
+        && data.anchorSentenceText is string && data.anchorSentenceText.size() <= 1000
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.spoilerMode in ['no-spoilers', 'full-context']
+        && data.tutorStyle in ['concise', 'socratic', 'deep-dive']
+        && data.interactionMode in ['live', 'chat']
+        && data.messagesJson is string && data.messagesJson.size() >= 2 && data.messagesJson.size() <= 300000
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /lectures/{lectureId} {
+      allow get, list: if isDocOwner();
+
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidLecture(request.resource.data)
+        && request.resource.data.lastPositionSec == 0
+        && request.resource.data.lastSentenceIndex == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isDocOwner()
+        && isValidLecture(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'ownerId',
+          'audioFileName',
+          'durationSec',
+          'sentenceCount',
+          'transcriptJson',
+          'createdAt'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title',
+          'speaker',
+          'description',
+          'lastPositionSec',
+          'lastSentenceIndex',
+          'updatedAt'
+        ])
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isDocOwner();
+    }
+
+    match /qaThreads/{threadId} {
+      allow get, list: if isDocOwner();
+
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidQaThread(request.resource.data)
+        && isAuthorizedLectureTarget(request.resource.data.lectureId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isDocOwner()
+        && isValidQaThread(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'ownerId',
+          'lectureId',
+          'anchorTimeSec',
+          'anchorSentenceIndex',
+          'anchorSentenceText',
+          'createdAt'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title',
+          'spoilerMode',
+          'tutorStyle',
+          'interactionMode',
+          'messagesJson',
+          'messageCount',
+          'updatedAt'
+        ])
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isDocOwner();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

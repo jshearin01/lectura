@@ -1,0 +1,107 @@
+{
+  "id": "demo-attention-lecture",
+  "title": "Why Attention Mechanisms Transformed AI",
+  "speaker": "Dr. Elena Vance · Machine Learning Foundations",
+  "description": "A crisp walkthrough from RNN information bottlenecks to Query/Key/Value self-attention, multi-head parallelism, and modern long-context breakthroughs.",
+  "audioUrl": "/demo/attention-lecture.mp3",
+  "audioFileName": "attention-lecture.mp3",
+  "durationSec": 117.43,
+  "sentences": [
+    {
+      "index": 0,
+      "start": 0,
+      "end": 6.5,
+      "text": "Welcome to today's mini-lecture on why attention mechanisms transformed modern artificial intelligence."
+    },
+    {
+      "index": 1,
+      "start": 6.5,
+      "end": 13.7,
+      "text": "For years, language models processed text using recurrent neural networks, reading one word at a time from left to right."
+    },
+    {
+      "index": 2,
+      "start": 13.7,
+      "end": 22.1,
+      "text": "Each time the network read a new word, it had to squeeze the entire meaning of everything it had seen so far into a single hidden state vector."
+    },
+    {
+      "index": 3,
+      "start": 22.1,
+      "end": 29.5,
+      "text": "Imagine reading a fifty-page mystery novel through a tiny drinking straw, trying to summarize every clue on a single sticky note."
+    },
+    {
+      "index": 4,
+      "start": 29.5,
+      "end": 35.1,
+      "text": "By the time you reached the final chapter, early details had blurred together or vanished completely."
+    },
+    {
+      "index": 5,
+      "start": 35.1,
+      "end": 41.9,
+      "text": "Researchers called this the information bottleneck, and it also forced training to run sequentially rather than in parallel."
+    },
+    {
+      "index": 6,
+      "start": 41.9,
+      "end": 49.3,
+      "text": "In 2017, the Transformer architecture broke through that bottleneck with a surprisingly elegant idea called self-attention."
+    },
+    {
+      "index": 7,
+      "start": 49.3,
+      "end": 56.7,
+      "text": "Instead of passing information down a long chain, self-attention lets every word look directly at every other word in the sentence at once."
+    },
+    {
+      "index": 8,
+      "start": 56.7,
+      "end": 65.8,
+      "text": "Each word produces three learned vectors: a Query asking what it needs, a Key advertising what it offers, and a Value carrying its actual meaning."
+    },
+    {
+      "index": 9,
+      "start": 65.8,
+      "end": 73.6,
+      "text": "Think of walking into a research library with a specific question in mind, scanning the book titles on the shelf, and pulling down only the volumes that match."
+    },
+    {
+      "index": 10,
+      "start": 73.6,
+      "end": 82.3,
+      "text": "When the sentence says 'the trophy didn't fit in the suitcase because it was too big,' attention directly links the word 'it' straight back to 'trophy.'"
+    },
+    {
+      "index": 11,
+      "start": 82.3,
+      "end": 90.1,
+      "text": "Even better, transformers run multiple attention heads in parallel, so one head can track grammar while another tracks tone, facts, or long-range references."
+    },
+    {
+      "index": 12,
+      "start": 90.1,
+      "end": 97.6,
+      "text": "Because every token communicates simultaneously, training scales dramatically across modern accelerators instead of waiting word by word."
+    },
+    {
+      "index": 13,
+      "start": 97.6,
+      "end": 104.7,
+      "text": "There is, however, one classic catch: comparing every word against every other word grows quadratically as the document gets longer."
+    },
+    {
+      "index": 14,
+      "start": 104.7,
+      "end": 109.5,
+      "text": "Double the length of a book, and naive attention demands four times as much compute and memory."
+    },
+    {
+      "index": 15,
+      "start": 109.5,
+      "end": 117.43,
+      "text": "Modern systems overcome that wall with flash attention, grouped queries, and sparse routing, unlocking million-token reasoning over entire codebases and lectures."
+    }
+  ]
+}

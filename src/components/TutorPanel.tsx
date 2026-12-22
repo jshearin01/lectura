@@ -1,0 +1,1027 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Bookmark,
+  BookmarkCheck,
+  Eye,
+  EyeOff,
+  History,
+  MessageSquare,
+  Mic,
+  MicOff,
+  Play,
+  Radio,
+  Send,
+  SlidersHorizontal,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type {
+  InteractionMode,
+  LectureRecord,
+  QaMessage,
+  QaThreadRecord,
+  SpoilerMode,
+  TutorStyle,
+} from '../types';
+import { formatTime } from '../lib/transcriptParser';
+import { GeminiLiveVoiceEngine } from '../lib/liveAudioEngine';
+
+interface TutorPanelProps {
+  lecture: LectureRecord;
+  currentTimeSec: number;
+  currentSentenceIndex: number;
+  isLecturePlaying: boolean;
+  isSignedIn: boolean;
+  serverAiConfigured: boolean;
+  clientApiKey: string;
+  onOpenApiKey: () => void;
+  spoilerMode: SpoilerMode;
+  tutorStyle: TutorStyle;
+  interactionMode: InteractionMode;
+  activeMessages: QaMessage[];
+  activeThreadId: string | null;
+  activeThreadSaved: boolean;
+  threads: QaThreadRecord[];
+  isInterruptOpen: boolean;
+  liveAutoStartNonce: number;
+  onSpoilerModeChange: (mode: SpoilerMode) => void;
+  onTutorStyleChange: (style: TutorStyle) => void;
+  onInteractionModeChange: (mode: InteractionMode) => void;
+  onLiveActiveChange: (active: boolean) => void;
+  onPauseLecture: () => void;
+  onResumeLecture: () => void;
+  onAppendMessages: (msgs: QaMessage[], mode: InteractionMode) => Promise<void>;
+  onSaveCurrentThread: () => Promise<void>;
+  onStartFreshThread: () => void;
+  onSelectThread: (thread: QaThreadRecord) => void;
+  onDeleteThread: (threadId: string) => Promise<void>;
+  onNotify: (msg: string) => void;
+}
+
+const STARTER_PROMPTS = [
+  'Explain what was just said in plain English',
+  'Give me a concrete real-world example',
+  'How does this connect to earlier points?',
+  'Quiz me on what I just heard',
+];
+
+export const TutorPanel: React.FC<TutorPanelProps> = ({
+  lecture,
+  currentTimeSec,
+  currentSentenceIndex,
+  isLecturePlaying,
+  isSignedIn,
+  serverAiConfigured,
+  clientApiKey,
+  onOpenApiKey,
+  spoilerMode,
+  tutorStyle,
+  interactionMode,
+  activeMessages,
+  activeThreadId,
+  activeThreadSaved,
+  threads,
+  isInterruptOpen,
+  liveAutoStartNonce,
+  onSpoilerModeChange,
+  onTutorStyleChange,
+  onInteractionModeChange,
+  onLiveActiveChange,
+  onPauseLecture,
+  onResumeLecture,
+  onAppendMessages,
+  onSaveCurrentThread,
+  onStartFreshThread,
+  onSelectThread,
+  onDeleteThread,
+  onNotify,
+}) => {
+  const [panelTab, setPanelTab] = useState<'active' | 'history'>('active');
+  const [showMobileTune, setShowMobileTune] = useState(false);
+  const [draftInput, setDraftInput] = useState('');
+  const [isSendingChat, setIsSendingChat] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(true);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [isTranscribingVoice, setIsTranscribingVoice] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<'idle' | 'connecting' | 'listening' | 'speaking' | 'error'>('idle');
+  const [liveMuted, setLiveMuted] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveInputDraft, setLiveInputDraft] = useState('');
+  const [liveOutputDraft, setLiveOutputDraft] = useState('');
+  const [audioLevels, setAudioLevels] = useState({ input: 0, output: 0 });
+
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsUrlRef = useRef<string | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const liveEngineRef = useRef<GeminiLiveVoiceEngine | null>(null);
+  const liveInputAccRef = useRef('');
+  const liveOutputAccRef = useRef('');
+  const prevAutoStartNonceRef = useRef(liveAutoStartNonce);
+
+  const currentSentence = lecture.sentences[currentSentenceIndex] || null;
+  const isLiveRunning =
+    liveStatus === 'connecting' || liveStatus === 'listening' || liveStatus === 'speaking';
+  const aiReady = serverAiConfigured || Boolean(clientApiKey);
+
+  const priorThreadsSummary = threads
+    .slice(0, 6)
+    .map((t) => `- At Sentence #${t.anchorSentenceIndex + 1} (${formatTime(t.anchorTimeSec)}): "${t.title}"`)
+    .join('\n');
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [activeMessages.length, liveInputDraft, liveOutputDraft, isSendingChat]);
+
+  useEffect(() => {
+    onLiveActiveChange(isLiveRunning);
+  }, [isLiveRunning, onLiveActiveChange]);
+
+  // Clean up voice resources on unmount or lecture change
+  useEffect(() => {
+    return () => {
+      liveEngineRef.current?.stop(false);
+      stopTtsPlayback();
+    };
+  }, [lecture.id]);
+
+  // Auto-start Live Voice if parent triggered Pause & Ask while in Live mode
+  useEffect(() => {
+    if (liveAutoStartNonce > prevAutoStartNonceRef.current) {
+      prevAutoStartNonceRef.current = liveAutoStartNonce;
+      setPanelTab('active');
+      if (interactionMode === 'live' && !isLiveRunning && aiReady) {
+        void startLiveVoice();
+      }
+    }
+  }, [liveAutoStartNonce]);
+
+  const stopTtsPlayback = () => {
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current.src = '';
+      ttsAudioRef.current = null;
+    }
+    if (ttsUrlRef.current) {
+      URL.revokeObjectURL(ttsUrlRef.current);
+      ttsUrlRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    setSpeakingMsgId(null);
+  };
+
+  const speakText = async (text: string, msgId: string) => {
+    stopTtsPlayback();
+    setSpeakingMsgId(msgId);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (clientApiKey) headers['x-gemini-api-key'] = clientApiKey;
+      const resp = await fetch('/api/tts', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text, voiceName: 'Aoede' }),
+      });
+      if (!resp.ok) throw new Error('TTS fallback');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      ttsUrlRef.current = url;
+      const audio = new Audio(url);
+      ttsAudioRef.current = audio;
+      audio.onended = () => {
+        setSpeakingMsgId(null);
+      };
+      audio.onerror = () => {
+        setSpeakingMsgId(null);
+      };
+      await audio.play();
+    } catch {
+      // Graceful browser speechSynthesis fallback
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        const clean = text.replace(/[*_#`~>]/g, '');
+        const utter = new SpeechSynthesisUtterance(clean);
+        utter.rate = 1.03;
+        utter.onend = () => setSpeakingMsgId(null);
+        utter.onerror = () => setSpeakingMsgId(null);
+        window.speechSynthesis.speak(utter);
+      } else {
+        setSpeakingMsgId(null);
+      }
+    }
+  };
+
+  const flushLiveTurnToThread = async () => {
+    const userText = liveInputAccRef.current.trim();
+    const assistantText = liveOutputAccRef.current.trim();
+    liveInputAccRef.current = '';
+    liveOutputAccRef.current = '';
+    setLiveInputDraft('');
+    setLiveOutputDraft('');
+
+    const batch: QaMessage[] = [];
+    const now = Date.now();
+    if (userText) {
+      batch.push({
+        id: `u-${now}`,
+        role: 'user',
+        text: userText,
+        mode: 'live',
+        createdAt: now,
+      });
+    }
+    if (assistantText) {
+      batch.push({
+        id: `a-${now + 1}`,
+        role: 'assistant',
+        text: assistantText,
+        mode: 'live',
+        createdAt: now + 1,
+      });
+    }
+    if (batch.length > 0) {
+      await onAppendMessages(batch, 'live');
+    }
+  };
+
+  const startLiveVoice = async () => {
+    if (!aiReady) {
+      onOpenApiKey();
+      return;
+    }
+    setLiveError(null);
+    stopTtsPlayback();
+    onPauseLecture();
+    setPanelTab('active');
+    setLiveMuted(false);
+
+    liveInputAccRef.current = '';
+    liveOutputAccRef.current = '';
+    setLiveInputDraft('');
+    setLiveOutputDraft('');
+
+    const engine = new GeminiLiveVoiceEngine({
+      onStatusChange: (status) => {
+        setLiveStatus(status);
+      },
+      onInputTranscript: (delta) => {
+        liveInputAccRef.current += delta;
+        setLiveInputDraft(liveInputAccRef.current);
+      },
+      onOutputTranscript: (delta) => {
+        liveOutputAccRef.current += delta;
+        setLiveOutputDraft(liveOutputAccRef.current);
+      },
+      onTurnComplete: () => {
+        void flushLiveTurnToThread();
+      },
+      onInterrupted: () => {
+        if (liveOutputAccRef.current.trim()) {
+          void flushLiveTurnToThread();
+        }
+      },
+      onLevelChange: (input, output) => {
+        setAudioLevels({ input, output });
+      },
+      onError: (msg) => {
+        setLiveError(msg);
+        setLiveStatus('error');
+      },
+      onClosed: (reason) => {
+        void flushLiveTurnToThread();
+        if (reason && reason !== 'Session ended') {
+          setLiveError(reason);
+        }
+        setLiveStatus('idle');
+      },
+    });
+
+    liveEngineRef.current = engine;
+    await engine.start({
+      lectureTitle: lecture.title,
+      speaker: lecture.speaker,
+      sentences: lecture.sentences,
+      currentSentenceIndex,
+      currentTimeSec,
+      spoilerMode,
+      tutorStyle,
+      priorThreadsSummary,
+      voiceName: 'Aoede',
+      apiKey: clientApiKey || undefined,
+    });
+  };
+
+  const stopLiveVoice = async () => {
+    await flushLiveTurnToThread();
+    liveEngineRef.current?.stop(true);
+    liveEngineRef.current = null;
+    setLiveMuted(false);
+    setLiveStatus('idle');
+  };
+
+  const handleToggleLiveMute = () => {
+    const next = !liveMuted;
+    setLiveMuted(next);
+    liveEngineRef.current?.setMuted(next);
+  };
+
+  const sendChatQuestion = async (questionText: string, forceSpeak = false) => {
+    const trimmed = questionText.trim();
+    if (!trimmed || isSendingChat) return;
+
+    if (!aiReady) {
+      onOpenApiKey();
+      return;
+    }
+
+    onPauseLecture();
+    stopTtsPlayback();
+    setDraftInput('');
+
+    if (interactionMode === 'live' && isLiveRunning && liveEngineRef.current) {
+      liveInputAccRef.current = trimmed;
+      setLiveInputDraft(trimmed);
+      liveEngineRef.current.sendText(trimmed);
+      return;
+    }
+
+    setIsSendingChat(true);
+    const userMsg: QaMessage = {
+      id: `u-${Date.now()}`,
+      role: 'user',
+      text: trimmed,
+      mode: 'chat',
+      createdAt: Date.now(),
+    };
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (clientApiKey) headers['x-gemini-api-key'] = clientApiKey;
+      const resp = await fetch('/api/chat', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          lectureTitle: lecture.title,
+          speaker: lecture.speaker,
+          sentences: lecture.sentences,
+          currentSentenceIndex,
+          currentTimeSec,
+          spoilerMode,
+          tutorStyle,
+          priorThreadsSummary,
+          messages: activeMessages,
+          userMessage: trimmed,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (data?.needsApiKey) onOpenApiKey();
+        throw new Error(data?.error || 'Tutor request failed.');
+      }
+
+      const assistantMsg: QaMessage = {
+        id: `a-${Date.now()}`,
+        role: 'assistant',
+        text: data.reply,
+        mode: 'chat',
+        createdAt: Date.now(),
+      };
+
+      await onAppendMessages([userMsg, assistantMsg], 'chat');
+
+      if (autoSpeak || forceSpeak) {
+        void speakText(assistantMsg.text, assistantMsg.id);
+      }
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'Unable to reach tutor.');
+    } finally {
+      setIsSendingChat(false);
+    }
+  };
+
+  // Turn-based Speech-to-Text (Web Speech API with MediaRecorder -> Gemini fallback)
+  const toggleTurnVoiceRecord = async () => {
+    if (isRecordingVoice) {
+      if (speechRecRef.current) {
+        speechRecRef.current.stop();
+        speechRecRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      setIsRecordingVoice(false);
+      return;
+    }
+
+    if (!aiReady) {
+      onOpenApiKey();
+      return;
+    }
+
+    onPauseLecture();
+    stopTtsPlayback();
+
+    const SpeechRecCtor =
+      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
+        .SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+
+    if (SpeechRecCtor) {
+      try {
+        const rec = new SpeechRecCtor() as {
+          lang: string;
+          interimResults: boolean;
+          maxAlternatives: number;
+          onresult: (e: { results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void;
+          onerror: () => void;
+          onend: () => void;
+          start: () => void;
+          stop: () => void;
+        };
+        rec.lang = 'en-US';
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+
+        let finalTranscript = '';
+        rec.onresult = (event) => {
+          let combined = '';
+          for (let i = 0; i < event.results.length; i++) {
+            combined += event.results[i][0].transcript;
+            if (event.results[i].isFinal) {
+              finalTranscript = combined;
+            }
+          }
+          setDraftInput(combined);
+        };
+        rec.onerror = () => {
+          setIsRecordingVoice(false);
+          speechRecRef.current = null;
+        };
+        rec.onend = () => {
+          setIsRecordingVoice(false);
+          speechRecRef.current = null;
+          const spoken = finalTranscript.trim();
+          if (spoken) {
+            void sendChatQuestion(spoken, true);
+          }
+        };
+
+        speechRecRef.current = rec;
+        setIsRecordingVoice(true);
+        rec.start();
+        return;
+      } catch {
+        // fall back to MediaRecorder
+      }
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recordedChunksRef.current = [];
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(recordedChunksRef.current, { type: mimeType || 'audio/webm' });
+        if (blob.size < 400) return;
+        setIsTranscribingVoice(true);
+        try {
+          const fd = new FormData();
+          fd.append('audio', blob, 'question.webm');
+          const headers: Record<string, string> = {};
+          if (clientApiKey) headers['x-gemini-api-key'] = clientApiKey;
+          const res = await fetch('/api/transcribe-question', { method: 'POST', headers, body: fd });
+          const data = await res.json();
+          if (res.ok && data.text) {
+            await sendChatQuestion(data.text, true);
+          } else {
+            if (data?.needsApiKey) onOpenApiKey();
+            onNotify(data?.error || 'Could not understand speech. Try again.');
+          }
+        } catch {
+          onNotify('Voice transcription failed. Try typing instead.');
+        } finally {
+          setIsTranscribingVoice(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      setIsRecordingVoice(true);
+      recorder.start();
+    } catch {
+      onNotify('Microphone permission is required for voice questions.');
+    }
+  };
+
+  const handleDoneAndResume = async () => {
+    if (isLiveRunning) {
+      await stopLiveVoice();
+    }
+    stopTtsPlayback();
+    onResumeLecture();
+  };
+
+  const orbScale = 1 + Math.max(audioLevels.input, audioLevels.output) * 0.42;
+
+  return (
+    <aside className="tutor-column" aria-label="AI Lecture Tutor">
+      {/* Exact Playback Context Anchor Bar (collapsible settings drawer on mobile) */}
+      <div className={`tutor-anchor-card ${showMobileTune ? 'tune-open' : ''}`}>
+        <div className="anchor-top-row">
+          <span className="anchor-label">
+            S#{lecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0} · {formatTime(currentTimeSec)}
+            <span className="mobile-anchor-pills">
+              · {spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full'} ·{' '}
+              {tutorStyle === 'concise' ? 'Concise' : tutorStyle === 'socratic' ? 'Socratic' : 'Deep'}
+            </span>
+          </span>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {activeMessages.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ minHeight: 28, fontSize: '0.74rem', padding: '0 8px' }}
+                onClick={onStartFreshThread}
+                title="Start a fresh Q&A thread at this timestamp"
+              >
+                New
+              </button>
+            )}
+            <button
+              type="button"
+              className={`btn btn-sm mobile-tune-btn ${showMobileTune ? 'btn-teal' : 'btn-secondary'}`}
+              onClick={() => setShowMobileTune((v) => !v)}
+              aria-expanded={showMobileTune}
+              aria-label="Tutor settings"
+            >
+              <SlidersHorizontal size={13} />
+              <span>Tune</span>
+            </button>
+          </div>
+        </div>
+
+        <p className="anchor-snippet">
+          “{currentSentence ? currentSentence.text : 'Play or select any sentence to anchor your tutor.'}”
+        </p>
+
+        <div className="tutor-controls-grid">
+          <div className="segmented-control" role="group" aria-label="Spoiler protection mode">
+            <button
+              id="btn-spoiler-off"
+              type="button"
+              className={`seg-btn ${spoilerMode === 'no-spoilers' ? 'active' : ''}`}
+              onClick={() => onSpoilerModeChange('no-spoilers')}
+              title="Only use what has played so far"
+            >
+              <EyeOff size={13} />
+              <span>No Spoilers</span>
+            </button>
+            <button
+              id="btn-spoiler-full"
+              type="button"
+              className={`seg-btn ${spoilerMode === 'full-context' ? 'active' : ''}`}
+              onClick={() => onSpoilerModeChange('full-context')}
+              title="Allow tutor to connect earlier and later points in the lecture"
+            >
+              <Eye size={13} />
+              <span>Full Context</span>
+            </button>
+          </div>
+
+          <div className="segmented-control" role="group" aria-label="Tutor response style">
+            {(['concise', 'socratic', 'deep-dive'] as TutorStyle[]).map((style) => (
+              <button
+                key={style}
+                id={`btn-style-${style}`}
+                type="button"
+                className={`seg-btn ${tutorStyle === style ? 'active' : ''}`}
+                onClick={() => onTutorStyleChange(style)}
+              >
+                {style === 'concise' ? 'Concise' : style === 'socratic' ? 'Socratic' : 'Deep Dive'}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Mode Switcher */}
+      <div className="tutor-mode-bar">
+        <div className="mode-tabs">
+          <button
+            id="btn-mode-live"
+            type="button"
+            className={`mode-tab ${panelTab === 'active' && interactionMode === 'live' ? 'active' : ''}`}
+            onClick={() => {
+              setPanelTab('active');
+              onInteractionModeChange('live');
+            }}
+          >
+            <Radio size={14} />
+            <span>Live Voice</span>
+          </button>
+
+          <button
+            id="btn-mode-chat"
+            type="button"
+            className={`mode-tab ${panelTab === 'active' && interactionMode === 'chat' ? 'active' : ''}`}
+            onClick={() => {
+              if (isLiveRunning) void stopLiveVoice();
+              setPanelTab('active');
+              onInteractionModeChange('chat');
+            }}
+          >
+            <MessageSquare size={14} />
+            <span>Voice &amp; Text</span>
+          </button>
+
+          <button
+            id="btn-tab-history"
+            type="button"
+            className={`mode-tab ${panelTab === 'history' ? 'active' : ''}`}
+            onClick={() => setPanelTab(panelTab === 'history' ? 'active' : 'history')}
+          >
+            <History size={14} />
+            <span>Q&amp;As ({threads.length})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* On-device API Key prompt when server-side secret is not mounted */}
+      {!aiReady && (
+        <div className="resume-banner" style={{ background: 'var(--amber-soft)', borderBottomColor: '#ecd9b5' }}>
+          <span className="resume-banner-text" style={{ color: '#5c3b07' }}>
+            Add your free Gemini API key to activate Live Voice &amp; Tutor.
+          </span>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={onOpenApiKey}
+          >
+            Set AI Key
+          </button>
+        </div>
+      )}
+
+      {/* Satisfying Resume Bar whenever paused in a Q&A session */}
+      {(isInterruptOpen || isLiveRunning || (!isLecturePlaying && activeMessages.length > 0)) && (
+        <div className="resume-banner">
+          <span className="resume-banner-text">
+            {isLiveRunning ? 'Paused for live voice' : 'Ready to continue?'}
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            {activeMessages.length > 0 && !activeThreadSaved && (
+              <button
+                id="btn-save-thread-bookmark"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void onSaveCurrentThread()}
+                title={isSignedIn ? 'Save Q&A marker' : 'Sign in with Google to save Q&A marker'}
+              >
+                <Bookmark size={14} />
+                <span>Save</span>
+              </button>
+            )}
+            {activeMessages.length > 0 && activeThreadSaved && (
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  fontSize: '0.75rem',
+                  color: 'var(--teal)',
+                  fontWeight: 600,
+                }}
+              >
+                <BookmarkCheck size={14} /> <span className="hide-mobile">Synced</span>
+              </span>
+            )}
+            <button
+              id="btn-resume-lecture"
+              type="button"
+              className="btn btn-teal btn-sm"
+              onClick={() => void handleDoneAndResume()}
+            >
+              <Play size={13} />
+              <span>Resume</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {panelTab === 'history' ? (
+        <div className="threads-list">
+          {threads.length === 0 ? (
+            <div className="empty-tutor-state">
+              <p className="empty-tutor-title">No saved Q&amp;A markers yet</p>
+              <p className="empty-tutor-sub">
+                Pause anywhere in the lecture and ask a question. Your synced Q&amp;As appear as timeline markers here.
+              </p>
+            </div>
+          ) : (
+            threads.map((thread) => (
+              <div
+                key={thread.id}
+                className={`thread-card ${activeThreadId === thread.id ? 'active' : ''}`}
+                onClick={() => {
+                  onSelectThread(thread);
+                  setPanelTab('active');
+                }}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectThread(thread);
+                    setPanelTab('active');
+                  }
+                }}
+              >
+                <div className="thread-card-head">
+                  <span className="mono-badge">
+                    {formatTime(thread.anchorTimeSec)} · S#{thread.anchorSentenceIndex + 1}
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      {thread.messages.length} msgs · {thread.tutorStyle}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ padding: 4, borderRadius: 6 }}
+                      title="Delete Q&A marker"
+                      aria-label="Delete Q&A marker"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onDeleteThread(thread.id);
+                      }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+                <p className="thread-card-title">{thread.title}</p>
+                <p className="thread-card-anchor">“{thread.anchorSentenceText}”</p>
+              </div>
+            ))
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Live Voice Controls Stage (auto-compacts on mobile when conversation messages exist) */}
+          {interactionMode === 'live' && (
+            <div className={`live-stage ${activeMessages.length > 0 || liveInputDraft || liveOutputDraft ? 'has-messages' : ''}`}>
+              <div className="voice-orb-wrap">
+                <div
+                  className={`voice-orb-ring ${liveStatus === 'speaking' ? 'speaking' : ''}`}
+                  style={{
+                    transform: `scale(${isLiveRunning ? orbScale : 0.92})`,
+                    opacity: isLiveRunning ? 1 : 0.35,
+                  }}
+                />
+                <button
+                  id="btn-live-orb"
+                  type="button"
+                  className={`voice-orb-btn ${
+                    liveStatus === 'speaking'
+                      ? 'speaking'
+                      : liveStatus === 'connecting'
+                        ? 'connecting'
+                        : ''
+                  }`}
+                  onClick={() => {
+                    if (isLiveRunning) void stopLiveVoice();
+                    else void startLiveVoice();
+                  }}
+                  aria-label={isLiveRunning ? 'Stop live voice conversation' : 'Start live voice conversation'}
+                >
+                  {isLiveRunning ? <Square size={22} /> : <Mic size={24} />}
+                </button>
+              </div>
+
+              <div className="live-stage-copy">
+                <div className="live-status-text">
+                  {liveStatus === 'idle' && 'Tap to Pause & Talk Live'}
+                  {liveStatus === 'connecting' && 'Connecting live tutor...'}
+                  {liveStatus === 'listening' && (liveMuted ? 'Microphone muted' : 'Listening — ask anything')}
+                  {liveStatus === 'speaking' && 'Tutor speaking (interrupt anytime)'}
+                  {liveStatus === 'error' && 'Live voice paused'}
+                </div>
+
+                <div className="live-hint-text">
+                  {liveError ? (
+                    <span style={{ color: 'var(--danger)' }}>{liveError}</span>
+                  ) : isLiveRunning ? (
+                    `Anchored at S#${currentSentenceIndex + 1} (${spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full Context'})`
+                  ) : (
+                    'Hands-free voice Q&A anchored to your exact timestamp.'
+                  )}
+                </div>
+              </div>
+
+              {isLiveRunning && (
+                <div className="live-action-row">
+                  <button
+                    id="btn-live-mute"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleToggleLiveMute}
+                  >
+                    {liveMuted ? <MicOff size={14} /> : <Mic size={14} />}
+                    <span>{liveMuted ? 'Unmute' : 'Mute'}</span>
+                  </button>
+                  <button
+                    id="btn-live-stop"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void stopLiveVoice()}
+                  >
+                    <Square size={13} />
+                    <span>End</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Conversation Messages Feed */}
+          <div className="messages-scroll" role="log" aria-live="polite">
+            {activeMessages.length === 0 && !liveInputDraft && !liveOutputDraft ? (
+              <div className="empty-tutor-state">
+                <p className="empty-tutor-title">
+                  Ask anything about Sentence #{lecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0}
+                </p>
+                <p className="empty-tutor-sub">
+                  {spoilerMode === 'no-spoilers'
+                    ? 'Your tutor knows every word played so far and avoids spoiling upcoming points.'
+                    : 'Your tutor can connect this exact moment with concepts from anywhere in the lecture.'}
+                </p>
+                <div className="prompt-chips">
+                  {STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      className="prompt-chip"
+                      onClick={() => void sendChatQuestion(prompt)}
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <>
+                {activeMessages.map((msg) => (
+                  <div key={msg.id} className={`msg-bubble ${msg.role}`}>
+                    <div>{msg.text}</div>
+                    <div className="msg-footer">
+                      <span>{msg.role === 'user' ? 'You' : 'Lectura Tutor'}</span>
+                      {msg.role === 'assistant' && (
+                        <button
+                          type="button"
+                          className="speak-mini-btn"
+                          onClick={() => {
+                            if (speakingMsgId === msg.id) stopTtsPlayback();
+                            else void speakText(msg.text, msg.id);
+                          }}
+                        >
+                          {speakingMsgId === msg.id ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                          <span>{speakingMsgId === msg.id ? 'Stop' : 'Listen'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+
+                {liveInputDraft && (
+                  <div className="msg-bubble user streaming">
+                    <div>{liveInputDraft}</div>
+                    <div className="msg-footer">
+                      <span>Listening...</span>
+                    </div>
+                  </div>
+                )}
+
+                {liveOutputDraft && (
+                  <div className="msg-bubble assistant streaming">
+                    <div>{liveOutputDraft}</div>
+                    <div className="msg-footer">
+                      <span>Speaking live...</span>
+                    </div>
+                  </div>
+                )}
+
+                {isSendingChat && (
+                  <div className="msg-bubble assistant streaming">
+                    Thinking through Sentence #{currentSentenceIndex + 1}...
+                  </div>
+                )}
+              </>
+            )}
+            <div ref={messagesEndRef} />
+          </div>
+
+          {/* Composer Area (Turn-based Voice + Text, or Live text inject) */}
+          <div className="composer-area">
+            {interactionMode === 'chat' && (
+              <div className="composer-meta-row">
+                <label className="toggle-inline">
+                  <input
+                    type="checkbox"
+                    checked={autoSpeak}
+                    onChange={(e) => {
+                      setAutoSpeak(e.target.checked);
+                      if (!e.target.checked) stopTtsPlayback();
+                    }}
+                  />
+                  <span>Speak replies aloud</span>
+                </label>
+
+                {speakingMsgId && (
+                  <button
+                    type="button"
+                    className="speak-mini-btn"
+                    onClick={stopTtsPlayback}
+                  >
+                    <VolumeX size={12} />
+                    <span>Stop audio</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            <form
+              className="composer-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void sendChatQuestion(draftInput);
+              }}
+            >
+              {interactionMode === 'chat' && (
+                <button
+                  id="btn-turn-mic"
+                  type="button"
+                  className={`mic-record-btn ${isRecordingVoice ? 'recording' : ''}`}
+                  onClick={() => void toggleTurnVoiceRecord()}
+                  disabled={isTranscribingVoice || isSendingChat}
+                  aria-label={isRecordingVoice ? 'Stop voice recording' : 'Speak a question'}
+                  title={isRecordingVoice ? 'Tap to send spoken question' : 'Speak your question'}
+                >
+                  {isRecordingVoice ? <Square size={18} /> : <Mic size={19} />}
+                </button>
+              )}
+
+              <textarea
+                id="input-tutor-question"
+                className="composer-input"
+                rows={1}
+                placeholder={
+                  isTranscribingVoice
+                    ? 'Transcribing your voice...'
+                    : interactionMode === 'live' && isLiveRunning
+                      ? 'Or type a term/question into the live call...'
+                      : `Ask about Sentence #${lecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0}...`
+                }
+                value={draftInput}
+                onChange={(e) => setDraftInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void sendChatQuestion(draftInput);
+                  }
+                }}
+              />
+
+              <button
+                id="btn-send-question"
+                type="submit"
+                className="send-btn"
+                disabled={!draftInput.trim() || isSendingChat}
+                aria-label="Send question"
+              >
+                <Send size={18} />
+              </button>
+            </form>
+          </div>
+        </>
+      )}
+    </aside>
+  );
+};

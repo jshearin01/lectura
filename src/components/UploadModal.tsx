@@ -1,0 +1,804 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  FileAudio,
+  FileText,
+  Loader2,
+  Lock,
+  Package,
+  RotateCcw,
+  Sparkles,
+  StopCircle,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { TranscriptSentence } from '../types';
+import { extractTranscriptMetadata, formatTime, parseTranscriptInput } from '../lib/transcriptParser';
+import { unpackLectureBundleFile, type UnpackedBundle } from '../lib/lectureBundle';
+import {
+  clearPendingTranscribeJob,
+  createOrResumePendingJob,
+  loadPendingTranscribeAudio,
+  loadPendingTranscribeJob,
+  mergeCompletedChunkSentences,
+  runResumableTranscription,
+  type PendingTranscribeJob,
+  type TranscriptionProgress,
+} from '../lib/chunkedTranscriber';
+
+interface UploadModalProps {
+  isOpen: boolean;
+  initialMode?: 'create' | 'import';
+  autoResumePending?: boolean;
+  isSignedIn: boolean;
+  serverAiConfigured: boolean;
+  clientApiKey: string;
+  onOpenApiKey: () => void;
+  onClose: () => void;
+  onSaveLecture: (payload: {
+    audioFile: File;
+    title: string;
+    speaker: string;
+    description: string;
+    durationSec: number;
+    sentences: TranscriptSentence[];
+  }) => Promise<void>;
+  onImportBundle: (bundle: UnpackedBundle) => Promise<void>;
+}
+
+function measureAudioDuration(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const audio = new Audio();
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => {
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      URL.revokeObjectURL(url);
+      resolve(dur);
+    };
+    audio.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(0);
+    };
+    audio.src = url;
+  });
+}
+
+export const UploadModal: React.FC<UploadModalProps> = ({
+  isOpen,
+  initialMode = 'create',
+  autoResumePending = false,
+  isSignedIn,
+  serverAiConfigured,
+  clientApiKey,
+  onOpenApiKey,
+  onClose,
+  onSaveLecture,
+  onImportBundle,
+}) => {
+  const [modalMode, setModalMode] = useState<'create' | 'import'>(initialMode);
+  const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [durationSec, setDurationSec] = useState(0);
+  const [title, setTitle] = useState('');
+  const [speaker, setSpeaker] = useState('');
+  const [description, setDescription] = useState('');
+  const [transcriptTab, setTranscriptTab] = useState<'auto' | 'manual'>('auto');
+  const [manualText, setManualText] = useState('');
+  const [manualFileName, setManualFileName] = useState('');
+  const [autoSentences, setAutoSentences] = useState<TranscriptSentence[]>([]);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [txProgress, setTxProgress] = useState<TranscriptionProgress | null>(null);
+  const [resumedBanner, setResumedBanner] = useState<string | null>(null);
+
+  // Portable .lectura.zip bundle import state
+  const [bundleFileName, setBundleFileName] = useState('');
+  const [unpackedBundle, setUnpackedBundle] = useState<UnpackedBundle | null>(null);
+  const [isUnpacking, setIsUnpacking] = useState(false);
+
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const resumedOnceRef = useRef(false);
+
+  useEffect(() => {
+    if (isOpen && !isTranscribing) {
+      setModalMode(initialMode);
+      setError(null);
+    }
+  }, [isOpen, initialMode, isTranscribing]);
+
+  // Guard accidental browser tab close while actively transcribing
+  useEffect(() => {
+    if (!isTranscribing) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isTranscribing]);
+
+  // Block Escape key while modal is locked during transcription
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isTranscribing) {
+          e.preventDefault();
+          e.stopPropagation();
+        } else {
+          onClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isOpen, isTranscribing, onClose]);
+
+  const executeJob = async (job: PendingTranscribeJob, file: File) => {
+    if (!serverAiConfigured && !clientApiKey) {
+      onOpenApiKey();
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setError(null);
+    setIsTranscribing(true);
+
+    try {
+      const { job: finishedJob, sentences } = await runResumableTranscription({
+        job,
+        file,
+        clientApiKey,
+        signal: controller.signal,
+        onNeedsApiKey: onOpenApiKey,
+        onProgress: (prog, updatedJob) => {
+          setTxProgress(prog);
+          if (updatedJob.title && !title.trim()) setTitle(updatedJob.title);
+          if (updatedJob.speaker && !speaker.trim()) setSpeaker(updatedJob.speaker);
+          if (updatedJob.description && !description.trim()) setDescription(updatedJob.description);
+        },
+      });
+
+      setAutoSentences(sentences);
+      if (finishedJob.title) setTitle(finishedJob.title);
+      if (finishedJob.speaker) setSpeaker(finishedJob.speaker);
+      if (finishedJob.description) setDescription(finishedJob.description);
+      setResumedBanner(null);
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? `${err.message} Progress has been saved — tap Resume Transcription to continue.`
+          : 'Transcription paused. Progress is saved — tap Resume Transcription to continue.'
+      );
+    } finally {
+      setIsTranscribing(false);
+      abortRef.current = null;
+    }
+  };
+
+  // Automatically restore & resume an interrupted transcription after refresh/reopen
+  useEffect(() => {
+    if (!isOpen || !autoResumePending || resumedOnceRef.current || isTranscribing) return;
+    const pending = loadPendingTranscribeJob();
+    if (!pending) return;
+
+    resumedOnceRef.current = true;
+    setModalMode('create');
+    setTranscriptTab('auto');
+
+    void loadPendingTranscribeAudio().then((cachedFile) => {
+      if (!cachedFile) {
+        void clearPendingTranscribeJob();
+        return;
+      }
+
+      setAudioFile(cachedFile);
+      setDurationSec(pending.durationSec);
+      if (pending.title) setTitle(pending.title);
+      if (pending.speaker) setSpeaker(pending.speaker);
+      if (pending.description) setDescription(pending.description);
+
+      const doneCount = Object.keys(pending.completedChunks).length;
+      const total = pending.chunks.length;
+
+      if (pending.status === 'completed' || doneCount >= total) {
+        const merged = mergeCompletedChunkSentences(pending);
+        setAutoSentences(merged);
+        setTxProgress({
+          completedCount: total,
+          totalChunks: total,
+          percent: 100,
+          sentencesSoFar: merged.length,
+          elapsedSec: 0,
+          etaSec: 0,
+          latestSentence: merged[merged.length - 1]?.text || '',
+          stageLabel: `Restored finished transcript (${merged.length} sentences). Ready to save!`,
+        });
+        setResumedBanner('Restored your finished transcription from before refresh.');
+      } else {
+        setResumedBanner(
+          `Resuming transcription from segment ${doneCount + 1} of ${total} (${Math.round(
+            (doneCount / total) * 100
+          )}% already saved).`
+        );
+        void executeJob(pending, cachedFile);
+      }
+    });
+  }, [isOpen, autoResumePending, isTranscribing, serverAiConfigured, clientApiKey]);
+
+  const manualSentences = useMemo(() => {
+    if (!manualText.trim()) return [];
+    return parseTranscriptInput(manualText, manualFileName, durationSec);
+  }, [manualText, manualFileName, durationSec]);
+
+  const activeSentences = transcriptTab === 'auto' ? autoSentences : manualSentences;
+
+  if (!isOpen) return null;
+
+  const handleRequestClose = () => {
+    // Strictly lock modal while transcribing so user cannot accidentally exit
+    if (isTranscribing) return;
+    onClose();
+  };
+
+  const handleBundlePick = async (file: File | null) => {
+    if (!file || isTranscribing) return;
+    setError(null);
+    setIsUnpacking(true);
+    setUnpackedBundle(null);
+    setBundleFileName(file.name);
+    try {
+      const bundle = await unpackLectureBundleFile(file);
+      setUnpackedBundle(bundle);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not read lecture bundle.');
+      setBundleFileName('');
+    } finally {
+      setIsUnpacking(false);
+    }
+  };
+
+  const handleAudioPick = async (file: File | null) => {
+    if (!file || isTranscribing) return;
+    if (file.name.toLowerCase().endsWith('.zip')) {
+      setModalMode('import');
+      await handleBundlePick(file);
+      return;
+    }
+    setError(null);
+    setResumedBanner(null);
+    setTxProgress(null);
+    setAudioFile(file);
+    setAutoSentences([]);
+    if (!title.trim()) {
+      setTitle(file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' '));
+    }
+    const dur = await measureAudioDuration(file);
+    setDurationSec(Number(dur.toFixed(2)));
+  };
+
+  const handleTranscriptFilePick = async (file: File | null) => {
+    if (!file || isTranscribing) return;
+    setError(null);
+    const content = await file.text();
+    setManualFileName(file.name);
+    setManualText(content);
+    const meta = extractTranscriptMetadata(content, file.name);
+    if (meta.title && !title.trim()) setTitle(meta.title);
+    if (meta.speaker && !speaker.trim()) setSpeaker(meta.speaker);
+    if (meta.description && !description.trim()) setDescription(meta.description);
+  };
+
+  const handleAutoTranscribe = async () => {
+    if (!audioFile) {
+      setError('Select an MP3 or audio file first.');
+      return;
+    }
+    if (!serverAiConfigured && !clientApiKey) {
+      onOpenApiKey();
+      return;
+    }
+    if (audioFile.size > 120 * 1024 * 1024) {
+      setError('Audio file exceeds 120 MB. Please compress or attach an existing transcript.');
+      return;
+    }
+
+    const job = await createOrResumePendingJob(audioFile, durationSec, {
+      title: title.trim(),
+      speaker: speaker.trim(),
+      description: description.trim(),
+    });
+    await executeJob(job, audioFile);
+  };
+
+  const handleCancelAndDiscard = async () => {
+    abortRef.current?.abort();
+    setIsTranscribing(false);
+    setTxProgress(null);
+    setResumedBanner(null);
+    setAutoSentences([]);
+    await clearPendingTranscribeJob();
+    setError(null);
+  };
+
+  const handleSave = async () => {
+    if (isTranscribing) return;
+
+    if (modalMode === 'import') {
+      if (!unpackedBundle) {
+        setError('Please select a .lectura.zip bundle file first.');
+        return;
+      }
+      setError(null);
+      setIsSaving(true);
+      try {
+        await onImportBundle(unpackedBundle);
+        setUnpackedBundle(null);
+        setBundleFileName('');
+        onClose();
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Could not import bundle.');
+      } finally {
+        setIsSaving(false);
+      }
+      return;
+    }
+
+    if (!audioFile) {
+      setError('Please select an MP3 or audio file.');
+      return;
+    }
+    if (activeSentences.length === 0) {
+      setError(
+        transcriptTab === 'auto'
+          ? 'Run Auto-Transcribe first, or switch to Attach / Paste Transcript.'
+          : 'Please attach or paste a transcript.'
+      );
+      return;
+    }
+
+    setError(null);
+    setIsSaving(true);
+    try {
+      const effectiveDuration =
+        durationSec > 0 ? durationSec : activeSentences[activeSentences.length - 1].end || 60;
+      await onSaveLecture({
+        audioFile,
+        title: title.trim() || audioFile.name.replace(/\.[^.]+$/, '') || 'Untitled Lecture',
+        speaker: speaker.trim(),
+        description: description.trim(),
+        durationSec: effectiveDuration,
+        sentences: activeSentences,
+      });
+      await clearPendingTranscribeJob();
+      setAudioFile(null);
+      setTitle('');
+      setSpeaker('');
+      setDescription('');
+      setManualText('');
+      setAutoSentences([]);
+      setTxProgress(null);
+      setResumedBanner(null);
+      onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not save lecture.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const pendingJobSnapshot = loadPendingTranscribeJob();
+  const hasResumableCheckpoint =
+    !isTranscribing &&
+    Boolean(
+      pendingJobSnapshot &&
+        audioFile &&
+        pendingJobSnapshot.fileName === audioFile.name &&
+        pendingJobSnapshot.status === 'running' &&
+        Object.keys(pendingJobSnapshot.completedChunks).length > 0
+    );
+
+  const canSubmit =
+    !isTranscribing &&
+    !isSaving &&
+    (modalMode === 'import'
+      ? Boolean(unpackedBundle)
+      : Boolean(audioFile) && activeSentences.length > 0);
+
+  return (
+    <div
+      className="modal-backdrop"
+      onClick={handleRequestClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Add or import lecture"
+    >
+      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <h2 className="modal-title">
+              {isTranscribing ? 'Transcribing Lecture...' : 'Add or Import Lecture'}
+            </h2>
+            {isTranscribing && (
+              <span className="tx-lock-badge" title="Modal locked while transcription runs">
+                <Lock size={12} /> Locked
+              </span>
+            )}
+          </div>
+          {!isTranscribing && (
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              onClick={handleRequestClose}
+              aria-label="Close upload modal"
+            >
+              <X size={20} />
+            </button>
+          )}
+        </div>
+
+        <div className="modal-body">
+          {/* Mode Switcher */}
+          {!isTranscribing && (
+            <div className="segmented-control" style={{ alignSelf: 'flex-start' }}>
+              <button
+                id="btn-mode-new-mp3"
+                type="button"
+                className={`seg-btn ${modalMode === 'create' ? 'active' : ''}`}
+                onClick={() => {
+                  setModalMode('create');
+                  setError(null);
+                }}
+              >
+                <FileAudio size={13} />
+                <span>New MP3</span>
+              </button>
+              <button
+                id="btn-mode-import-bundle"
+                type="button"
+                className={`seg-btn ${modalMode === 'import' ? 'active' : ''}`}
+                onClick={() => {
+                  setModalMode('import');
+                  setError(null);
+                }}
+              >
+                <Package size={13} />
+                <span>Import Bundle (.zip)</span>
+              </button>
+            </div>
+          )}
+
+          {resumedBanner && (
+            <div
+              style={{
+                padding: '9px 12px',
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--teal-soft)',
+                color: 'var(--teal)',
+                fontSize: '0.82rem',
+                fontWeight: 500,
+              }}
+            >
+              {resumedBanner}
+            </div>
+          )}
+
+          {error && <div className="error-inline">{error}</div>}
+
+          {modalMode === 'import' ? (
+            <div>
+              <span className="field-label">Select a .lectura.zip file exported from another device</span>
+              <label className={`dropzone ${unpackedBundle ? 'has-file' : ''}`} style={{ display: 'block' }}>
+                <input
+                  id="input-import-bundle"
+                  type="file"
+                  accept=".zip,application/zip,application/x-zip-compressed"
+                  style={{ display: 'none' }}
+                  onChange={(e) => void handleBundlePick(e.target.files?.[0] || null)}
+                />
+                {isUnpacking ? (
+                  <div>
+                    <Loader2 size={24} className="spin" style={{ color: 'var(--accent)', marginBottom: 6 }} />
+                    <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Unpacking lecture bundle...</div>
+                  </div>
+                ) : unpackedBundle ? (
+                  <div>
+                    <Package size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
+                    <div style={{ fontWeight: 600, fontSize: '0.93rem' }}>
+                      {unpackedBundle.manifest.lecture.title}
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 3 }}>
+                      {bundleFileName} · {unpackedBundle.manifest.lecture.sentences.length} sentences ·{' '}
+                      {formatTime(unpackedBundle.manifest.lecture.durationSec)}
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--teal)', marginTop: 4, fontWeight: 500 }}>
+                      {unpackedBundle.audioFile
+                        ? `MP3 audio included (${(unpackedBundle.audioFile.size / (1024 * 1024)).toFixed(1)} MB)`
+                        : 'Transcript-only bundle (no audio file included)'}
+                      {unpackedBundle.manifest.threads.length > 0 &&
+                        ` · ${unpackedBundle.manifest.threads.length} Q&A ${
+                          unpackedBundle.manifest.threads.length === 1 ? 'marker' : 'markers'
+                        }`}
+                    </div>
+                  </div>
+                ) : (
+                  <div>
+                    <Package size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
+                    <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Tap to pick a .lectura.zip bundle</div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                      Restores MP3 audio, synced transcript, and timeline Q&amp;A threads in one tap
+                    </div>
+                  </div>
+                )}
+              </label>
+            </div>
+          ) : (
+            <>
+              {/* Step 1: Pick MP3 */}
+              <div>
+                <span className="field-label">1. Audio Recording (MP3, M4A, WAV)</span>
+                <label
+                  className={`dropzone ${audioFile ? 'has-file' : ''}`}
+                  style={{
+                    display: 'block',
+                    opacity: isTranscribing ? 0.72 : 1,
+                    pointerEvents: isTranscribing ? 'none' : 'auto',
+                  }}
+                >
+                  <input
+                    id="input-upload-mp3"
+                    type="file"
+                    accept="audio/*,.mp3,.wav,.m4a,.ogg,.zip"
+                    disabled={isTranscribing}
+                    style={{ display: 'none' }}
+                    onChange={(e) => void handleAudioPick(e.target.files?.[0] || null)}
+                  />
+                  <FileAudio size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
+                  {audioFile ? (
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>{audioFile.name}</div>
+                      <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {(audioFile.size / (1024 * 1024)).toFixed(1)} MB
+                        {durationSec > 0 ? ` · ${formatTime(durationSec)}` : ''} · Cached locally on device
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Tap to select an MP3 lecture</div>
+                      <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                        Long MP3s are automatically split into parallel chunks with resumable progress
+                      </div>
+                    </div>
+                  )}
+                </label>
+              </div>
+
+              {/* Step 2: Transcript Source */}
+              <div>
+                <span className="field-label">2. Timestamped Transcript</span>
+                {!isTranscribing && (
+                  <div className="segmented-control" style={{ marginBottom: 10 }}>
+                    <button
+                      type="button"
+                      className={`seg-btn ${transcriptTab === 'auto' ? 'active' : ''}`}
+                      onClick={() => setTranscriptTab('auto')}
+                    >
+                      <Sparkles size={13} />
+                      <span>Auto-Transcribe</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${transcriptTab === 'manual' ? 'active' : ''}`}
+                      onClick={() => setTranscriptTab('manual')}
+                    >
+                      <FileText size={13} />
+                      <span>Attach / Paste</span>
+                    </button>
+                  </div>
+                )}
+
+                {transcriptTab === 'auto' ? (
+                  <div className="tx-progress-card">
+                    {isTranscribing && txProgress ? (
+                      <>
+                        <div className="tx-progress-top">
+                          <span style={{ fontWeight: 600, fontSize: '0.86rem', color: 'var(--text-primary)' }}>
+                            {txProgress.stageLabel}
+                          </span>
+                          <span className="mono-badge">{txProgress.percent}%</span>
+                        </div>
+
+                        <div className="tx-progress-track" role="progressbar" aria-valuenow={txProgress.percent} aria-valuemin={0} aria-valuemax={100}>
+                          <div className="tx-progress-fill" style={{ width: `${Math.max(4, txProgress.percent)}%` }} />
+                        </div>
+
+                        <div className="tx-progress-stats">
+                          <span>
+                            Segments: <strong>{txProgress.completedCount}/{txProgress.totalChunks}</strong>
+                          </span>
+                          <span>
+                            Sentences: <strong>{txProgress.sentencesSoFar}</strong>
+                          </span>
+                          <span>
+                            Elapsed: <strong>{formatTime(txProgress.elapsedSec)}</strong>
+                            {txProgress.etaSec !== null ? ` · ~${formatTime(txProgress.etaSec)} left` : ''}
+                          </span>
+                        </div>
+
+                        {txProgress.latestSentence && (
+                          <p className="tx-latest-line">“{txProgress.latestSentence}”</p>
+                        )}
+
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginTop: 10 }}>
+                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                            Safe to refresh — completed segments auto-resume.
+                          </span>
+                          <button
+                            id="btn-cancel-transcribe"
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ color: 'var(--danger)' }}
+                            onClick={() => void handleCancelAndDiscard()}
+                          >
+                            <StopCircle size={14} />
+                            <span>Cancel</span>
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                        <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', flex: 1 }}>
+                          {autoSentences.length > 0
+                            ? `Transcribed ${autoSentences.length} timestamped sentences.`
+                            : hasResumableCheckpoint
+                              ? 'Saved partial transcription found — resume right where you left off.'
+                              : 'Parallel chunked AI transcription with live progress & auto-resume.'}
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {hasResumableCheckpoint && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ color: 'var(--danger)' }}
+                              onClick={() => void handleCancelAndDiscard()}
+                            >
+                              Discard
+                            </button>
+                          )}
+                          <button
+                            id="btn-run-autotranscribe"
+                            type="button"
+                            className="btn btn-teal btn-sm"
+                            disabled={!audioFile || isTranscribing}
+                            onClick={() => void handleAutoTranscribe()}
+                          >
+                            {hasResumableCheckpoint ? <RotateCcw size={14} /> : <Sparkles size={14} />}
+                            <span>
+                              {hasResumableCheckpoint
+                                ? 'Resume Transcription'
+                                : autoSentences.length > 0
+                                  ? 'Re-Transcribe'
+                                  : 'Auto-Transcribe'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <label className="btn btn-secondary btn-sm" style={{ alignSelf: 'flex-start' }}>
+                      <Upload size={14} />
+                      <span>{manualFileName || 'Choose .json, .srt, .vtt, .txt, or .md file'}</span>
+                      <input
+                        type="file"
+                        accept=".srt,.vtt,.txt,.json,.md,text/plain,text/markdown,application/json"
+                        style={{ display: 'none' }}
+                        onChange={(e) => void handleTranscriptFilePick(e.target.files?.[0] || null)}
+                      />
+                    </label>
+                    <textarea
+                      className="field-textarea"
+                      placeholder="Or paste Lectura JSON, SRT, VTT, Markdown lecture script, or plain text..."
+                      value={manualText}
+                      onChange={(e) => setManualText(e.target.value)}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Metadata fields */}
+              <div className="form-grid-2">
+                <div>
+                  <label className="field-label" htmlFor="input-lecture-title">
+                    Lecture Title
+                  </label>
+                  <input
+                    id="input-lecture-title"
+                    className="field-input"
+                    type="text"
+                    maxLength={200}
+                    placeholder="e.g. Week 4 — Neural Attention"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="input-lecture-speaker">
+                    Speaker / Course (optional)
+                  </label>
+                  <input
+                    id="input-lecture-speaker"
+                    className="field-input"
+                    type="text"
+                    maxLength={120}
+                    placeholder="e.g. Prof. Elena Vance"
+                    value={speaker}
+                    onChange={(e) => setSpeaker(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              {/* Parsed Preview */}
+              {activeSentences.length > 0 && !isTranscribing && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--teal-soft)',
+                    color: 'var(--teal)',
+                    fontSize: '0.82rem',
+                  }}
+                >
+                  <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                    <Check size={14} /> Ready: {activeSentences.length} synced sentences
+                  </div>
+                  <div style={{ opacity: 0.9, fontStyle: 'italic' }}>
+                    [{formatTime(activeSentences[0].start)}] “{activeSentences[0].text.slice(0, 110)}”
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="modal-footer">
+          {!isTranscribing && (
+            <button type="button" className="btn btn-secondary" onClick={handleRequestClose}>
+              Cancel
+            </button>
+          )}
+          <button
+            id="btn-save-lecture"
+            type="button"
+            className="btn btn-primary"
+            disabled={!canSubmit}
+            onClick={() => void handleSave()}
+          >
+            {isTranscribing
+              ? `Transcribing (${txProgress?.percent ?? 0}%)...`
+              : isSaving
+                ? modalMode === 'import'
+                  ? 'Importing...'
+                  : 'Saving...'
+                : modalMode === 'import'
+                  ? isSignedIn
+                    ? 'Import & Open Lecture'
+                    : 'Sign in with Google & Import'
+                  : isSignedIn
+                    ? 'Save & Open Lecture'
+                    : 'Sign in with Google & Save'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

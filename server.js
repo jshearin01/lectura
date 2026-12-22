@@ -1,0 +1,823 @@
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import multer from 'multer';
+import { WebSocketServer, WebSocket } from 'ws';
+import { GoogleGenAI, Type } from '@google/genai';
+import { buildTutorSystemPrompt, buildTranscriptionPrompt } from './lib/prompts.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 8080);
+const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+
+const CHAT_MODELS = [
+  process.env.GEMINI_CHAT_MODEL || 'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+];
+const TRANSCRIBE_MODELS = [
+  process.env.GEMINI_TRANSCRIBE_MODEL || 'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+];
+const CHAT_MODEL = CHAT_MODELS[0];
+const TRANSCRIBE_MODEL = TRANSCRIBE_MODELS[0];
+const TTS_MODELS = [
+  process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts',
+  'gemini-3.8-flash-lite-tts',
+];
+const LIVE_MODELS = [
+  process.env.GEMINI_LIVE_MODEL || 'gemini-4-live',
+  'gemini-2.5-flash-native-audio-latest',
+];
+
+const serverAi = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
+
+function getRequestAi(req) {
+  if (serverAi) return serverAi;
+  const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
+  if (!headerKey || headerKey.length < 10 || headerKey.length > 256) return null;
+  return new GoogleGenAI({ apiKey: headerKey });
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '4mb' }));
+
+// Simple per-IP sliding window rate limiter for AI endpoints
+const rateBuckets = new Map();
+function rateLimit(maxPerMinute) {
+  return (req, res, next) => {
+    const ip = req.headers['x-forwarded-for']?.toString().split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
+    const key = `${req.path}:${ip}`;
+    const now = Date.now();
+    const bucket = (rateBuckets.get(key) || []).filter((ts) => now - ts < 60_000);
+    if (bucket.length >= maxPerMinute) {
+      return res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+    }
+    bucket.push(now);
+    rateBuckets.set(key, bucket);
+    next();
+  };
+}
+
+// Periodically prune stale rate-limit buckets
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, list] of rateBuckets.entries()) {
+    const active = list.filter((ts) => now - ts < 60_000);
+    if (active.length === 0) rateBuckets.delete(k);
+    else rateBuckets.set(k, active);
+  }
+}, 120_000).unref();
+
+const uploadAudio = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 30 * 1024 * 1024 },
+});
+
+const uploadQuestionAudio = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+});
+
+function pcm16ToWavBuffer(pcmBuffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const dataSize = pcmBuffer.length;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+function normalizeSentences(rawSentences, fallbackDuration = 0) {
+  if (!Array.isArray(rawSentences)) return [];
+  const cleaned = [];
+  let prevEnd = 0;
+  for (const item of rawSentences) {
+    const text = String(item?.text || '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    let start = Number(item?.start);
+    let end = Number(item?.end);
+    if (!Number.isFinite(start) || start < 0) start = prevEnd;
+    if (start < prevEnd && prevEnd - start > 0.5) start = prevEnd;
+    if (!Number.isFinite(end) || end <= start) end = start + Math.max(2.0, Math.min(10, text.split(/\s+/).length * 0.38));
+    cleaned.push({
+      index: cleaned.length,
+      start: Number(start.toFixed(2)),
+      end: Number(end.toFixed(2)),
+      text,
+    });
+    prevEnd = end;
+  }
+  if (fallbackDuration > 0 && cleaned.length > 0 && cleaned[cleaned.length - 1].end > fallbackDuration + 2) {
+    const scale = fallbackDuration / cleaned[cleaned.length - 1].end;
+    for (const s of cleaned) {
+      s.start = Number((s.start * scale).toFixed(2));
+      s.end = Number((s.end * scale).toFixed(2));
+    }
+  }
+  return cleaned;
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    serverAiConfigured: Boolean(serverAi),
+    liveModel: LIVE_MODELS[0],
+    chatModel: CHAT_MODEL,
+  });
+});
+
+async function generateWithFallback(client, models, payload) {
+  let lastErr = null;
+  for (const model of models) {
+    try {
+      const response = await client.models.generateContent({ model, ...payload });
+      return { response, model };
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[Gemini] model ${model} failed:`, err?.message || err);
+    }
+  }
+  throw lastErr || new Error('All Gemini models failed.');
+}
+
+// Turn-based context-aware Q&A chat
+app.post('/api/chat', rateLimit(40), async (req, res) => {
+  try {
+    const client = getRequestAi(req);
+    if (!client) {
+      return res.status(401).json({ error: 'Add your Gemini API key to activate the AI tutor.', needsApiKey: true });
+    }
+    const {
+      lectureTitle,
+      speaker,
+      sentences,
+      currentSentenceIndex,
+      currentTimeSec,
+      spoilerMode,
+      tutorStyle,
+      priorThreadsSummary,
+      messages,
+      userMessage,
+    } = req.body || {};
+
+    const cleanQuestion = String(userMessage || '').trim();
+    if (!cleanQuestion) {
+      return res.status(400).json({ error: 'Please provide a question.' });
+    }
+
+    const systemInstruction = buildTutorSystemPrompt({
+      lectureTitle,
+      speaker,
+      sentences,
+      currentSentenceIndex,
+      currentTimeSec,
+      spoilerMode,
+      tutorStyle,
+      priorThreadsSummary,
+      isVoice: false,
+    });
+
+    const history = Array.isArray(messages) ? messages.slice(-20) : [];
+    const contents = history
+      .filter((m) => m && typeof m.text === 'string' && m.text.trim())
+      .map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.text.trim() }],
+      }));
+    contents.push({
+      role: 'user',
+      parts: [{ text: cleanQuestion }],
+    });
+
+    const { response, model } = await generateWithFallback(client, CHAT_MODELS, {
+      contents,
+      config: {
+        systemInstruction,
+        temperature: 0.5,
+      },
+    });
+
+    const reply = (response.text || '').trim();
+    if (!reply) {
+      return res.status(502).json({ error: 'Received an empty response from the tutor model.' });
+    }
+
+    res.json({ reply, model });
+  } catch (err) {
+    console.error('[POST /api/chat] error:', err?.message || err);
+    res.status(500).json({ error: 'Unable to reach the AI tutor right now. Verify your API key and try again.' });
+  }
+});
+
+// Natural Text-to-Speech via Gemini TTS (returns audio/wav)
+app.post('/api/tts', rateLimit(30), async (req, res) => {
+  try {
+    const client = getRequestAi(req);
+    if (!client) {
+      return res.status(401).json({ error: 'Gemini API key required for neural voice.', needsApiKey: true });
+    }
+    const rawText = String(req.body?.text || '').trim();
+    const voiceName = String(req.body?.voiceName || 'Kore').trim();
+    if (!rawText) {
+      return res.status(400).json({ error: 'Text is required for speech synthesis.' });
+    }
+    const spokenText = rawText
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[*_#`~>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 1800);
+
+    let lastErr = null;
+    for (const modelName of TTS_MODELS) {
+      try {
+        const response = await client.models.generateContent({
+          model: modelName,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Speak the following tutoring reply warmly, clearly, and naturally:\n\n${spokenText}`,
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
+            },
+          },
+        });
+
+        const parts = response?.candidates?.[0]?.content?.parts || [];
+        const audioPart = parts.find((p) => p?.inlineData?.data);
+        if (audioPart?.inlineData?.data) {
+          const mimeType = audioPart.inlineData.mimeType || 'audio/L16;rate=24000';
+          const rawBuf = Buffer.from(audioPart.inlineData.data, 'base64');
+          if (mimeType.includes('wav')) {
+            res.setHeader('Content-Type', 'audio/wav');
+            return res.send(rawBuf);
+          }
+          const rateMatch = /rate=(\d+)/i.exec(mimeType);
+          const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+          const wav = pcm16ToWavBuffer(rawBuf, sampleRate, 1, 16);
+          res.setHeader('Content-Type', 'audio/wav');
+          return res.send(wav);
+        }
+      } catch (err) {
+        lastErr = err;
+        console.warn(`[POST /api/tts] model ${modelName} failed:`, err?.message || err);
+      }
+    }
+
+    console.error('[POST /api/tts] all models failed:', lastErr?.message || lastErr);
+    res.status(502).json({ error: 'Voice synthesis unavailable; falling back to browser voice.' });
+  } catch (err) {
+    console.error('[POST /api/tts] error:', err?.message || err);
+    res.status(500).json({ error: 'Speech synthesis failed.' });
+  }
+});
+
+// Auto-transcribe an uploaded MP3 / audio lecture into timestamped sentences
+app.post('/api/transcribe', rateLimit(10), uploadAudio.single('audio'), async (req, res) => {
+  let uploadedFileRef = null;
+  let client = null;
+  try {
+    client = getRequestAi(req);
+    if (!client) {
+      return res.status(401).json({ error: 'Add your Gemini API key to auto-transcribe MP3 files.', needsApiKey: true });
+    }
+    if (!req.file || !req.file.buffer?.length) {
+      return res.status(400).json({ error: 'Please attach an MP3 or audio file.' });
+    }
+
+    const mimeType =
+      req.file.mimetype && req.file.mimetype !== 'application/octet-stream'
+        ? req.file.mimetype
+        : 'audio/mpeg';
+    const durationHint = Number(req.body?.durationSec || 0);
+
+    let audioPart;
+    if (req.file.size > 12 * 1024 * 1024) {
+      const blob = new Blob([req.file.buffer], { type: mimeType });
+      uploadedFileRef = await client.files.upload({
+        file: blob,
+        config: { mimeType, displayName: req.file.originalname || 'lecture.mp3' },
+      });
+      audioPart = {
+        fileData: {
+          fileUri: uploadedFileRef.uri,
+          mimeType: uploadedFileRef.mimeType || mimeType,
+        },
+      };
+    } else {
+      audioPart = {
+        inlineData: {
+          mimeType,
+          data: req.file.buffer.toString('base64'),
+        },
+      };
+    }
+
+    const { response } = await generateWithFallback(client, TRANSCRIBE_MODELS, {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            audioPart,
+            {
+              text:
+                buildTranscriptionPrompt() +
+                (durationHint > 0
+                  ? `\nNote: The audio file duration is approximately ${durationHint.toFixed(1)} seconds.`
+                  : ''),
+            },
+          ],
+        },
+      ],
+      config: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            speaker: { type: Type.STRING },
+            description: { type: Type.STRING },
+            sentences: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  start: { type: Type.NUMBER },
+                  end: { type: Type.NUMBER },
+                  text: { type: Type.STRING },
+                },
+                required: ['start', 'end', 'text'],
+              },
+            },
+          },
+          required: ['title', 'sentences'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(response.text || '{}');
+    const sentences = normalizeSentences(parsed.sentences, durationHint);
+    if (sentences.length === 0) {
+      return res.status(422).json({ error: 'Could not detect spoken sentences in this audio file.' });
+    }
+
+    const estimatedDuration =
+      durationHint > 0 ? durationHint : sentences[sentences.length - 1].end;
+
+    res.json({
+      title: String(parsed.title || req.file.originalname.replace(/\.[^.]+$/, '') || 'Uploaded Lecture').slice(0, 200),
+      speaker: String(parsed.speaker || '').slice(0, 120),
+      description: String(parsed.description || '').slice(0, 1000),
+      durationSec: Number(estimatedDuration.toFixed(2)),
+      sentences,
+    });
+  } catch (err) {
+    console.error('[POST /api/transcribe] error:', err?.message || err);
+    res.status(500).json({ error: 'Auto-transcription failed. Verify your API key or attach an SRT/VTT transcript.' });
+  } finally {
+    if (uploadedFileRef?.name && client) {
+      client.files.delete({ name: uploadedFileRef.name }).catch(() => {});
+    }
+  }
+});
+
+// Fast single-chunk transcription for parallel + resumable long MP3 processing
+app.post('/api/transcribe-chunk', rateLimit(120), uploadAudio.single('audio'), async (req, res) => {
+  try {
+    const client = getRequestAi(req);
+    if (!client) {
+      return res.status(401).json({ error: 'Add your Gemini API key to auto-transcribe MP3 files.', needsApiKey: true });
+    }
+    if (!req.file || !req.file.buffer?.length) {
+      return res.status(400).json({ error: 'Missing audio chunk.' });
+    }
+
+    const mimeType =
+      req.file.mimetype && req.file.mimetype !== 'application/octet-stream'
+        ? req.file.mimetype
+        : 'audio/mpeg';
+    const chunkStartSec = Math.max(0, Number(req.body?.chunkStartSec || 0));
+    const chunkDurationSec = Math.max(1, Number(req.body?.chunkDurationSec || 120));
+    const includeMetadata = String(req.body?.includeMetadata || '') === 'true';
+
+    const fastChunkModels = [
+      process.env.GEMINI_FAST_TRANSCRIBE_MODEL || 'gemini-3.5-flash-lite',
+      'gemini-3.8-flash',
+    ];
+
+    const chunkPrompt = `Transcribe this ${chunkDurationSec.toFixed(1)}-second audio segment verbatim into clean, complete sentences with accurate relative start and end timestamps in seconds (from 0.0 to ${chunkDurationSec.toFixed(1)}).
+Rules:
+- Break into natural sentences (3 to 12 seconds each).
+- Preserve technical terms and punctuation accurately.
+- Return ONLY JSON matching the schema.${
+      includeMetadata
+        ? '\n- Also provide a concise lecture "title", optional "speaker" (empty string if unknown), and 1-sentence "description".'
+        : ''
+    }`;
+
+    const schemaProps = {
+      sentences: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            start: { type: Type.NUMBER },
+            end: { type: Type.NUMBER },
+            text: { type: Type.STRING },
+          },
+          required: ['start', 'end', 'text'],
+        },
+      },
+    };
+    if (includeMetadata) {
+      schemaProps.title = { type: Type.STRING };
+      schemaProps.speaker = { type: Type.STRING };
+      schemaProps.description = { type: Type.STRING };
+    }
+
+    const { response } = await generateWithFallback(client, fastChunkModels, {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: req.file.buffer.toString('base64'),
+              },
+            },
+            { text: chunkPrompt },
+          ],
+        },
+      ],
+      config: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: schemaProps,
+          required: ['sentences'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse(response.text || '{}');
+    const localSentences = normalizeSentences(parsed.sentences, chunkDurationSec);
+    const offsetSentences = localSentences.map((s) => ({
+      index: s.index,
+      start: Number((chunkStartSec + s.start).toFixed(2)),
+      end: Number((chunkStartSec + Math.min(chunkDurationSec, s.end)).toFixed(2)),
+      text: s.text,
+    }));
+
+    res.json({
+      sentences: offsetSentences,
+      title: includeMetadata ? String(parsed.title || '').slice(0, 200) : undefined,
+      speaker: includeMetadata ? String(parsed.speaker || '').slice(0, 120) : undefined,
+      description: includeMetadata ? String(parsed.description || '').slice(0, 1000) : undefined,
+    });
+  } catch (err) {
+    console.error('[POST /api/transcribe-chunk] error:', err?.message || err);
+    res.status(500).json({ error: 'Chunk transcription failed. Retrying automatically...' });
+  }
+});
+
+// Fallback Speech-to-Text for short recorded user questions (works on any browser)
+app.post('/api/transcribe-question', rateLimit(30), uploadQuestionAudio.single('audio'), async (req, res) => {
+  try {
+    const client = getRequestAi(req);
+    if (!client) {
+      return res.status(401).json({ error: 'Add your Gemini API key for voice transcription.', needsApiKey: true });
+    }
+    if (!req.file || !req.file.buffer?.length) {
+      return res.status(400).json({ error: 'No audio recording received.' });
+    }
+    const mimeType = req.file.mimetype || 'audio/webm';
+    const { response } = await generateWithFallback(client, TRANSCRIBE_MODELS, {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: req.file.buffer.toString('base64'),
+              },
+            },
+            {
+              text: 'Transcribe the user’s spoken question verbatim as plain text. Return only the transcript with no commentary.',
+            },
+          ],
+        },
+      ],
+      config: { temperature: 0 },
+    });
+
+    const text = (response.text || '').trim();
+    res.json({ text });
+  } catch (err) {
+    console.error('[POST /api/transcribe-question] error:', err?.message || err);
+    res.status(500).json({ error: 'Could not transcribe voice question.' });
+  }
+});
+
+// Static assets & SPA fallback
+const distDir = path.join(__dirname, 'dist');
+const publicDir = path.join(__dirname, 'public');
+app.get('/sw.js', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  next();
+});
+app.get('/manifest.webmanifest', (_req, res, next) => {
+  res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+  next();
+});
+if (fs.existsSync(publicDir)) {
+  app.use(express.static(publicDir, { maxAge: '1h' }));
+}
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir, { maxAge: '1h' }));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) return next();
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+const server = http.createServer(app);
+
+// Gemini Live API secure WebSocket proxy (/ws/live)
+const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+
+server.on('upgrade', (request, socket, head) => {
+  const pathname = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`).pathname;
+  if (pathname === '/ws/live') {
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
+  } else {
+    socket.destroy();
+  }
+});
+
+wss.on('connection', (clientWs) => {
+  let upstreamWs = null;
+  let closed = false;
+  let activeModelIndex = 0;
+  let lastStartPayload = null;
+  let setupDone = false;
+
+  const safeSendClient = (payload) => {
+    if (!closed && clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(JSON.stringify(payload));
+    }
+  };
+
+  const closeUpstream = (code = 1000, reason = 'Session ended') => {
+    if (upstreamWs) {
+      try {
+        if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
+          upstreamWs.close(code, reason);
+        }
+      } catch {
+        // ignore
+      }
+      upstreamWs = null;
+    }
+    setupDone = false;
+  };
+
+  const connectUpstream = (startContext, modelIdx = 0) => {
+    closeUpstream(1000, 'Reconnecting');
+    const sessionApiKey = GEMINI_API_KEY || String(startContext?.apiKey || '').trim();
+    if (!sessionApiKey) {
+      safeSendClient({
+        type: 'error',
+        needsApiKey: true,
+        message: 'Add your Gemini API key to start a Live Voice conversation.',
+      });
+      return;
+    }
+
+    const modelName = LIVE_MODELS[modelIdx] || LIVE_MODELS[0];
+    activeModelIndex = modelIdx;
+    const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(sessionApiKey)}`;
+
+    const systemPrompt = buildTutorSystemPrompt({
+      ...startContext,
+      isVoice: true,
+    });
+
+    const voiceName = startContext?.voiceName || 'Aoede';
+
+    upstreamWs = new WebSocket(wsUrl);
+
+    upstreamWs.on('open', () => {
+      if (closed || !upstreamWs) return;
+      const setupMsg = {
+        setup: {
+          model: `models/${modelName}`,
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
+            },
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction: {
+            parts: [{ text: systemPrompt }],
+          },
+        },
+      };
+      upstreamWs.send(JSON.stringify(setupMsg));
+    });
+
+    upstreamWs.on('message', (raw) => {
+      if (closed) return;
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+
+      if (msg.setupComplete) {
+        setupDone = true;
+        safeSendClient({ type: 'ready', model: modelName });
+        return;
+      }
+
+      if (msg.goAway) {
+        safeSendClient({ type: 'goAway', detail: msg.goAway });
+        return;
+      }
+
+      const sc = msg.serverContent;
+      if (!sc) return;
+
+      if (sc.interrupted) {
+        safeSendClient({ type: 'interrupted' });
+      }
+
+      if (sc.inputTranscription?.text) {
+        safeSendClient({
+          type: 'inputTranscript',
+          text: sc.inputTranscription.text,
+          finished: Boolean(sc.inputTranscription.finished),
+        });
+      }
+
+      if (sc.outputTranscription?.text) {
+        safeSendClient({
+          type: 'outputTranscript',
+          text: sc.outputTranscription.text,
+          finished: Boolean(sc.outputTranscription.finished),
+        });
+      }
+
+      const parts = sc.modelTurn?.parts || [];
+      for (const part of parts) {
+        if (part?.inlineData?.data) {
+          safeSendClient({
+            type: 'audio',
+            data: part.inlineData.data,
+            mimeType: part.inlineData.mimeType || 'audio/pcm;rate=24000',
+          });
+        }
+      }
+
+      if (sc.turnComplete) {
+        safeSendClient({ type: 'turnComplete' });
+      }
+    });
+
+    upstreamWs.on('error', (err) => {
+      console.error(`[WS /ws/live] upstream error (${modelName}):`, err?.message || err);
+    });
+
+    upstreamWs.on('close', (code, reasonBuf) => {
+      const reason = reasonBuf?.toString('utf8') || '';
+      if (closed) return;
+      // If initial setup failed on the primary model, transparently fall back once
+      if (!setupDone && activeModelIndex + 1 < LIVE_MODELS.length && lastStartPayload) {
+        console.warn(`[WS /ws/live] ${modelName} closed before setup (${code}: ${reason}), falling back to ${LIVE_MODELS[activeModelIndex + 1]}`);
+        connectUpstream(lastStartPayload, activeModelIndex + 1);
+        return;
+      }
+      if (code !== 1000 && code !== 1005) {
+        safeSendClient({
+          type: 'closed',
+          code,
+          reason: reason || 'Live voice connection closed.',
+        });
+      } else {
+        safeSendClient({ type: 'closed', code: 1000, reason: 'Session ended' });
+      }
+    });
+  };
+
+  clientWs.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'start') {
+      lastStartPayload = msg.context || {};
+      connectUpstream(lastStartPayload, 0);
+      return;
+    }
+
+    if (msg.type === 'end') {
+      closeUpstream(1000, 'User ended live voice');
+      return;
+    }
+
+    if (!upstreamWs || upstreamWs.readyState !== WebSocket.OPEN || !setupDone) {
+      return;
+    }
+
+    if (msg.type === 'audio' && typeof msg.data === 'string') {
+      upstreamWs.send(
+        JSON.stringify({
+          realtimeInput: {
+            audio: {
+              data: msg.data,
+              mimeType: msg.mimeType || 'audio/pcm;rate=16000',
+            },
+          },
+        })
+      );
+      return;
+    }
+
+    if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+      upstreamWs.send(
+        JSON.stringify({
+          realtimeInput: {
+            text: msg.text.trim(),
+          },
+        })
+      );
+      return;
+    }
+
+    if (msg.type === 'audioStreamEnd') {
+      upstreamWs.send(
+        JSON.stringify({
+          realtimeInput: {
+            audioStreamEnd: true,
+          },
+        })
+      );
+    }
+  });
+
+  clientWs.on('close', () => {
+    closed = true;
+    closeUpstream(1000, 'Client disconnected');
+  });
+
+  clientWs.on('error', () => {
+    closed = true;
+    closeUpstream(1000, 'Client error');
+  });
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`Lectura server listening on http://localhost:${PORT}`);
+});
