@@ -22,7 +22,13 @@ import {
   type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
-import type { LectureRecord, QaMessage, QaThreadRecord, TranscriptSentence } from '../types';
+import type {
+  LectureRecord,
+  PodcastFeedRecord,
+  QaMessage,
+  QaThreadRecord,
+  TranscriptSentence,
+} from '../types';
 
 interface FirebaseAppletConfig {
   apiKey?: string;
@@ -408,5 +414,130 @@ export async function deleteQaThreadDoc(threadId: string): Promise<void> {
     await deleteDoc(ref);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `qaThreads/${threadId}`);
+  }
+}
+
+export function subscribeUserPodcastFeeds(
+  uid: string,
+  onData: (feeds: PodcastFeedRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'podcastFeeds'), where('ownerId', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: PodcastFeedRecord[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        let importedGuids: string[] = [];
+        try {
+          const parsed = JSON.parse(String(d.importedGuidsJson || '[]'));
+          if (Array.isArray(parsed)) importedGuids = parsed.map(String);
+        } catch {
+          importedGuids = [];
+        }
+        items.push({
+          id: docSnap.id,
+          ownerId: String(d.ownerId || ''),
+          feedUrl: String(d.feedUrl || ''),
+          title: String(d.title || 'Podcast'),
+          author: String(d.author || ''),
+          artworkUrl: String(d.artworkUrl || ''),
+          autoCheck: Boolean(d.autoCheck),
+          importedGuids,
+          lastCheckedAtMs: Number(d.lastCheckedAtMs || 0),
+          createdAtMs: tsToMs(d.createdAt),
+          updatedAtMs: tsToMs(d.updatedAt),
+        });
+      });
+      items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      onData(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'podcastFeeds');
+      } catch (e) {
+        onError?.(e as Error);
+      }
+    }
+  );
+}
+
+export async function createPodcastFeedDoc(
+  uid: string,
+  feed: {
+    id: string;
+    feedUrl: string;
+    title: string;
+    author: string;
+    artworkUrl: string;
+    autoCheck: boolean;
+    importedGuids: string[];
+  }
+): Promise<void> {
+  const ref = doc(db, 'podcastFeeds', feed.id);
+  const safeGuids = feed.importedGuids.slice(-200);
+  const importedGuidsJson = JSON.stringify(safeGuids).slice(0, 59000);
+  const cleanArt = /^https?:\/\/\S+/i.test(feed.artworkUrl.trim()) ? feed.artworkUrl.trim().slice(0, 1000) : '';
+  try {
+    await setDoc(ref, {
+      ownerId: uid,
+      feedUrl: feed.feedUrl.trim().slice(0, 1000),
+      title: feed.title.trim().slice(0, 200) || 'Podcast',
+      author: feed.author.trim().slice(0, 120),
+      artworkUrl: cleanArt,
+      autoCheck: Boolean(feed.autoCheck),
+      importedGuidsJson,
+      lastCheckedAtMs: Math.floor(Date.now()),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `podcastFeeds/${feed.id}`);
+  }
+}
+
+export async function updatePodcastFeedDoc(
+  feedId: string,
+  patch: {
+    title?: string;
+    author?: string;
+    artworkUrl?: string;
+    autoCheck?: boolean;
+    importedGuids?: string[];
+    lastCheckedAtMs?: number;
+  }
+): Promise<void> {
+  const ref = doc(db, 'podcastFeeds', feedId);
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.title !== undefined) payload.title = patch.title.trim().slice(0, 200) || 'Podcast';
+  if (patch.author !== undefined) payload.author = patch.author.trim().slice(0, 120);
+  if (patch.artworkUrl !== undefined) {
+    payload.artworkUrl = /^https?:\/\/\S+/i.test(patch.artworkUrl.trim())
+      ? patch.artworkUrl.trim().slice(0, 1000)
+      : '';
+  }
+  if (patch.autoCheck !== undefined) payload.autoCheck = Boolean(patch.autoCheck);
+  if (patch.importedGuids !== undefined) {
+    payload.importedGuidsJson = JSON.stringify(patch.importedGuids.slice(-200)).slice(0, 59000);
+  }
+  if (patch.lastCheckedAtMs !== undefined) {
+    payload.lastCheckedAtMs = Math.max(0, Math.floor(patch.lastCheckedAtMs));
+  }
+  try {
+    await updateDoc(ref, payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `podcastFeeds/${feedId}`);
+  }
+}
+
+export async function deletePodcastFeedDoc(feedId: string): Promise<void> {
+  const ref = doc(db, 'podcastFeeds', feedId);
+  try {
+    await deleteDoc(ref);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `podcastFeeds/${feedId}`);
   }
 }

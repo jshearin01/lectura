@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { CheckCircle2, HardDrive, Package, Plus, Share2, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { CheckCircle2, HardDrive, Package, Plus, Rss, Share2, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import type { LectureRecord } from '../types';
 import { formatTime } from '../lib/transcriptParser';
 
@@ -15,7 +15,7 @@ interface LibraryModalProps {
   onExportLecture: (lecture: LectureRecord) => void;
   onDeleteLecture: (lectureId: string) => Promise<void>;
   onAttachLocalAudio: (lectureId: string, file: File) => Promise<void>;
-  onOpenUpload: (mode?: 'create' | 'import') => void;
+  onOpenUpload: (mode?: 'create' | 'podcast' | 'import') => void;
   onSignIn: () => void;
 }
 
@@ -113,7 +113,18 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
               style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}
             >
               <span>Synced Library ({userLectures.length})</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    onClose();
+                    onOpenUpload('podcast');
+                  }}
+                >
+                  <Rss size={14} />
+                  <span>Podcasts</span>
+                </button>
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -123,7 +134,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
                   }}
                 >
                   <Package size={14} />
-                  <span>Import Bundle</span>
+                  <span>Import</span>
                 </button>
                 <button
                   type="button"
@@ -134,7 +145,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
                   }}
                 >
                   <Plus size={14} />
-                  <span>Add Lecture</span>
+                  <span>Add MP3</span>
                 </button>
               </div>
             </div>

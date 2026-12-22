@@ -30,6 +30,18 @@ rules_version = '2';
 //    createdAt: timestamp (required, immutable)
 //    updatedAt: timestamp (required)
 //
+// 3. Collection podcastFeeds (ID: client-generated pod-*) -> fields:
+//    ownerId: string (required, immutable, 1..128)
+//    feedUrl: string (required, immutable, 8..1000, http:// or https://)
+//    title: string (required, 1..200)
+//    author: string (required, 0..120)
+//    artworkUrl: string (required, 0..1000, empty or http(s)://)
+//    autoCheck: bool (required)
+//    importedGuidsJson: string (required, 2..60000)
+//    lastCheckedAtMs: int (required, 0..4102444800000)
+//    createdAt: timestamp (required, immutable)
+//    updatedAt: timestamp (required)
+//
 // Access Matrix:
 // - /lectures/{lectureId}:
 //     get, list: authenticated owner (resource.data.ownerId == request.auth.uid)
@@ -40,6 +52,11 @@ rules_version = '2';
 //     get, list: authenticated owner (resource.data.ownerId == request.auth.uid)
 //     create: authenticated owner (request.resource.data.ownerId == request.auth.uid) targeting built-in demo or owned lecture
 //     update: authenticated owner -> mutable fields: title, spoilerMode, tutorStyle, interactionMode, messagesJson, messageCount, updatedAt
+//     delete: authenticated owner (resource.data.ownerId == request.auth.uid)
+// - /podcastFeeds/{feedId}:
+//     get, list: authenticated owner (resource.data.ownerId == request.auth.uid)
+//     create: authenticated owner (request.resource.data.ownerId == request.auth.uid), full schema + server timestamps
+//     update: authenticated owner -> mutable fields: title, author, artworkUrl, autoCheck, importedGuidsJson, lastCheckedAtMs, updatedAt
 //     delete: authenticated owner (resource.data.ownerId == request.auth.uid)
 // - All other paths: denied by default.
 
@@ -158,6 +175,7 @@ service cloud.firestore {
       allow get, list: if isDocOwner();
 
       allow create: if isAuthenticated()
+        && lectureId != 'demo-attention-lecture'
         && request.resource.data.ownerId == request.auth.uid
         && isValidLecture(request.resource.data)
         && request.resource.data.lastPositionSec == 0
@@ -215,6 +233,75 @@ service cloud.firestore {
           'interactionMode',
           'messagesJson',
           'messageCount',
+          'updatedAt'
+        ])
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isDocOwner();
+    }
+
+    function isValidPodcastFeed(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'feedUrl',
+          'title',
+          'author',
+          'artworkUrl',
+          'autoCheck',
+          'importedGuidsJson',
+          'lastCheckedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'feedUrl',
+          'title',
+          'author',
+          'artworkUrl',
+          'autoCheck',
+          'importedGuidsJson',
+          'lastCheckedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.feedUrl is string && data.feedUrl.size() >= 8 && data.feedUrl.size() <= 1000
+        && data.feedUrl.lower().matches('^https?://.+')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.author is string && data.author.size() <= 120
+        && data.artworkUrl is string && data.artworkUrl.size() <= 1000
+        && (data.artworkUrl == '' || data.artworkUrl.lower().matches('^https?://.+'))
+        && data.autoCheck is bool
+        && data.importedGuidsJson is string && data.importedGuidsJson.size() >= 2 && data.importedGuidsJson.size() <= 60000
+        && data.lastCheckedAtMs is int && data.lastCheckedAtMs >= 0 && data.lastCheckedAtMs <= 4102444800000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /podcastFeeds/{feedId} {
+      allow get, list: if isDocOwner();
+
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidPodcastFeed(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isDocOwner()
+        && isValidPodcastFeed(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'ownerId',
+          'feedUrl',
+          'createdAt'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title',
+          'author',
+          'artworkUrl',
+          'autoCheck',
+          'importedGuidsJson',
+          'lastCheckedAtMs',
           'updatedAt'
         ])
         && request.resource.data.updatedAt == request.time;

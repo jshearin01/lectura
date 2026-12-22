@@ -27,12 +27,18 @@ export interface LectureRecord {
   demoAudioUrl?: string;
 }
 
+export interface GroundingSource {
+  title: string;
+  uri: string;
+}
+
 export interface QaMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   mode: InteractionMode;
   createdAt: number;
+  sources?: GroundingSource[];
 }
 
 export interface QaThreadRecord {
@@ -51,4 +57,49 @@ export interface QaThreadRecord {
   createdAtMs: number;
   updatedAtMs: number;
   isLocalUnsaved?: boolean;
+}
+
+export interface PodcastSearchResult {
+  title: string;
+  author: string;
+  feedUrl: string;
+  artworkUrl: string;
+  episodeCount: number;
+  genre: string;
+}
+
+export interface PodcastEpisode {
+  guid: string;
+  title: string;
+  pubDate: string;
+  durationSec: number;
+  description: string;
+  audioUrl: string;
+  audioType: string;
+  audioBytes: number;
+  transcriptUrl: string | null;
+  transcriptType: string | null;
+}
+
+export interface ParsedPodcastFeed {
+  feedUrl: string;
+  title: string;
+  author: string;
+  description: string;
+  artworkUrl: string;
+  episodes: PodcastEpisode[];
+}
+
+export interface PodcastFeedRecord {
+  id: string;
+  ownerId: string;
+  feedUrl: string;
+  title: string;
+  author: string;
+  artworkUrl: string;
+  autoCheck: boolean;
+  importedGuids: string[];
+  lastCheckedAtMs: number;
+  createdAtMs: number;
+  updatedAtMs: number;
 }

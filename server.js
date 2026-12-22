@@ -1,12 +1,14 @@
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Type } from '@google/genai';
 import { buildTutorSystemPrompt, buildTranscriptionPrompt } from './lib/prompts.js';
+import { safeFetch, readBoundedText, parsePodcastRss } from './lib/podcast.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -159,6 +161,24 @@ async function generateWithFallback(client, models, payload) {
   throw lastErr || new Error('All Gemini models failed.');
 }
 
+function extractGroundingSources(groundingMetadata) {
+  const chunks = groundingMetadata?.groundingChunks;
+  if (!Array.isArray(chunks)) return [];
+  const seen = new Set();
+  const sources = [];
+  for (const chunk of chunks) {
+    const uri = String(chunk?.web?.uri || '').trim();
+    if (!uri || (!uri.startsWith('https://') && !uri.startsWith('http://')) || seen.has(uri)) {
+      continue;
+    }
+    seen.add(uri);
+    const title = String(chunk?.web?.title || '').trim() || new URL(uri).hostname;
+    sources.push({ title: title.slice(0, 120), uri: uri.slice(0, 500) });
+    if (sources.length >= 5) break;
+  }
+  return sources;
+}
+
 // Turn-based context-aware Q&A chat
 app.post('/api/chat', rateLimit(40), async (req, res) => {
   try {
@@ -174,6 +194,7 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
       currentTimeSec,
       spoilerMode,
       tutorStyle,
+      webSearchEnabled,
       priorThreadsSummary,
       messages,
       userMessage,
@@ -184,6 +205,8 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
       return res.status(400).json({ error: 'Please provide a question.' });
     }
 
+    const useWebSearch = Boolean(webSearchEnabled);
+
     const systemInstruction = buildTutorSystemPrompt({
       lectureTitle,
       speaker,
@@ -192,6 +215,7 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
       currentTimeSec,
       spoilerMode,
       tutorStyle,
+      webSearchEnabled: useWebSearch,
       priorThreadsSummary,
       isVoice: false,
     });
@@ -213,6 +237,7 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
       config: {
         systemInstruction,
         temperature: 0.5,
+        ...(useWebSearch ? { tools: [{ googleSearch: {} }] } : {}),
       },
     });
 
@@ -221,7 +246,11 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
       return res.status(502).json({ error: 'Received an empty response from the tutor model.' });
     }
 
-    res.json({ reply, model });
+    const sources = useWebSearch
+      ? extractGroundingSources(response.candidates?.[0]?.groundingMetadata)
+      : [];
+
+    res.json({ reply, model, sources });
   } catch (err) {
     console.error('[POST /api/chat] error:', err?.message || err);
     res.status(500).json({ error: 'Unable to reach the AI tutor right now. Verify your API key and try again.' });
@@ -551,6 +580,252 @@ app.post('/api/transcribe-question', rateLimit(30), uploadQuestionAudio.single('
   }
 });
 
+// Podcast discovery via public iTunes Search API
+app.get('/api/podcast/search', rateLimit(30), async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 140);
+    if (!q) {
+      return res.status(400).json({ error: 'Enter a podcast name or topic to search.' });
+    }
+    const url = `https://itunes.apple.com/search?media=podcast&entity=podcast&limit=12&term=${encodeURIComponent(q)}`;
+    const { response } = await safeFetch(url, {
+      headers: { Accept: 'application/json' },
+      timeoutMs: 12000,
+    });
+    if (!response.ok) {
+      return res.status(502).json({ error: 'Podcast directory search is temporarily unavailable.' });
+    }
+    const raw = await readBoundedText(response, 1024 * 1024);
+    const data = JSON.parse(raw);
+    const results = (Array.isArray(data.results) ? data.results : [])
+      .filter((item) => typeof item?.feedUrl === 'string' && item.feedUrl.startsWith('http'))
+      .map((item) => ({
+        title: String(item.collectionName || item.trackName || 'Untitled Podcast').slice(0, 200),
+        author: String(item.artistName || '').slice(0, 120),
+        feedUrl: String(item.feedUrl).slice(0, 1000),
+        artworkUrl: String(item.artworkUrl600 || item.artworkUrl100 || '').slice(0, 1000),
+        episodeCount: Number(item.trackCount) || 0,
+        genre: String(item.primaryGenreName || '').slice(0, 60),
+      }));
+    res.json({ results });
+  } catch (err) {
+    console.error('[GET /api/podcast/search] error:', err?.message || err);
+    res.status(500).json({ error: err?.message || 'Podcast search failed.' });
+  }
+});
+
+// Fetch & parse a podcast RSS / Atom feed safely
+app.get('/api/podcast/feed', rateLimit(30), async (req, res) => {
+  try {
+    const feedUrl = String(req.query.url || '').trim();
+    if (!feedUrl) {
+      return res.status(400).json({ error: 'Missing podcast RSS feed URL.' });
+    }
+    const { response, finalUrl } = await safeFetch(feedUrl, {
+      headers: { Accept: 'application/rss+xml, application/xml, text/xml, application/atom+xml, */*' },
+      timeoutMs: 18000,
+    });
+    if (!response.ok) {
+      return res.status(502).json({ error: `Feed server responded with HTTP ${response.status}.` });
+    }
+    const xmlText = await readBoundedText(response, 8 * 1024 * 1024);
+    if (!/<(rss|feed|channel)\b/i.test(xmlText)) {
+      return res.status(400).json({ error: 'That URL does not appear to be a valid podcast RSS/Atom XML feed.' });
+    }
+    const parsed = parsePodcastRss(xmlText, finalUrl);
+    if (parsed.episodes.length === 0) {
+      return res.status(404).json({ error: 'No playable audio episodes were found in that feed.' });
+    }
+    res.json(parsed);
+  } catch (err) {
+    console.error('[GET /api/podcast/feed] error:', err?.message || err);
+    const status = /Invalid URL|Only http|not allowed|restricted/i.test(err?.message || '') ? 400 : 502;
+    res.status(status).json({ error: err?.message || 'Could not load podcast feed.' });
+  }
+});
+
+// Fetch Podcasting 2.0 <podcast:transcript> file (SRT, VTT, JSON, TXT)
+app.get('/api/podcast/transcript', rateLimit(30), async (req, res) => {
+  try {
+    const transcriptUrl = String(req.query.url || '').trim();
+    if (!transcriptUrl) {
+      return res.status(400).json({ error: 'Missing transcript URL.' });
+    }
+    const { response, finalUrl } = await safeFetch(transcriptUrl, {
+      headers: { Accept: 'text/vtt, application/srt, application/json, text/plain, */*' },
+      timeoutMs: 15000,
+    });
+    if (!response.ok) {
+      return res.status(502).json({ error: `Transcript server responded with HTTP ${response.status}.` });
+    }
+    const text = await readBoundedText(response, 4 * 1024 * 1024);
+    const contentType = response.headers.get('content-type') || 'text/plain';
+    let fileName = 'transcript.txt';
+    try {
+      const base = path.basename(new URL(finalUrl).pathname);
+      if (base && base.includes('.')) fileName = base;
+    } catch {
+      // ignore
+    }
+    if (contentType.includes('vtt') && !fileName.endsWith('.vtt')) fileName = 'transcript.vtt';
+    else if ((contentType.includes('srt') || contentType.includes('subrip')) && !fileName.endsWith('.srt')) fileName = 'transcript.srt';
+    else if (contentType.includes('json') && !fileName.endsWith('.json')) fileName = 'transcript.json';
+
+    res.json({ text, contentType, fileName });
+  } catch (err) {
+    console.error('[GET /api/podcast/transcript] error:', err?.message || err);
+    const status = /Invalid URL|Only http|not allowed|restricted/i.test(err?.message || '') ? 400 : 502;
+    res.status(status).json({ error: err?.message || 'Could not fetch episode transcript.' });
+  }
+});
+
+const MAX_AUDIO_CHUNK_BYTES = 8 * 1024 * 1024; // Keep well below Cloud Run 32 MiB HTTP/1.1 response limit
+const MAX_SINGLE_AUDIO_BYTES = 24 * 1024 * 1024;
+
+// Probe podcast audio length & Range support
+app.head('/api/podcast/audio', rateLimit(120), async (req, res) => {
+  try {
+    const audioUrl = String(req.query.url || '').trim();
+    if (!audioUrl) return res.status(400).end();
+    let { response } = await safeFetch(audioUrl, { method: 'HEAD', timeoutMs: 15000 });
+    if (response.status === 405 || response.status === 403 || !response.ok) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore
+      }
+      ({ response } = await safeFetch(audioUrl, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-0' },
+        timeoutMs: 15000,
+      }));
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    if (!response.ok && response.status !== 206) {
+      return res.status(502).end();
+    }
+    let totalBytes = Number(response.headers.get('content-length') || 0);
+    const contentRange = response.headers.get('content-range') || '';
+    const m = contentRange.match(/\/(\d+)$/);
+    if (m) totalBytes = Number(m[1]);
+    const contentType = response.headers.get('content-type') || 'audio/mpeg';
+    const acceptRanges = response.headers.get('accept-ranges') || (response.status === 206 ? 'bytes' : 'none');
+
+    if (totalBytes > 0) res.setHeader('Content-Length', String(totalBytes));
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', acceptRanges);
+    res.setHeader('X-Lectura-Audio-Bytes', String(totalBytes));
+    res.status(200).end();
+  } catch {
+    res.status(502).end();
+  }
+});
+
+// Range-chunked audio streaming proxy for podcast episodes
+app.get('/api/podcast/audio', rateLimit(180), async (req, res) => {
+  try {
+    const audioUrl = String(req.query.url || '').trim();
+    if (!audioUrl) {
+      return res.status(400).json({ error: 'Missing audio URL.' });
+    }
+
+    const reqRange = String(req.headers.range || '').trim();
+    let upstreamHeaders = {};
+    if (reqRange) {
+      const m = reqRange.match(/^bytes=(\d+)-(\d*)$/);
+      if (!m) {
+        return res.status(416).json({ error: 'Invalid Range header.' });
+      }
+      const start = Number(m[1]);
+      const requestedEnd = m[2] ? Number(m[2]) : start + MAX_AUDIO_CHUNK_BYTES - 1;
+      const clampedEnd = Math.min(requestedEnd, start + MAX_AUDIO_CHUNK_BYTES - 1);
+      if (clampedEnd < start) {
+        return res.status(416).json({ error: 'Invalid byte range.' });
+      }
+      upstreamHeaders = { Range: `bytes=${start}-${clampedEnd}` };
+    }
+
+    const { response } = await safeFetch(audioUrl, {
+      method: 'GET',
+      headers: upstreamHeaders,
+      timeoutMs: 30000,
+    });
+
+    if (!response.ok && response.status !== 206) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return res.status(502).json({ error: `Podcast host returned HTTP ${response.status}.` });
+    }
+
+    const contentType = (response.headers.get('content-type') || 'audio/mpeg').toLowerCase();
+    if (contentType.includes('text/html') || contentType.includes('application/xml')) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return res.status(502).json({ error: 'Podcast host returned a web page instead of an audio file.' });
+    }
+
+    const contentLength = Number(response.headers.get('content-length') || 0);
+    if (response.status === 200 && contentLength > MAX_SINGLE_AUDIO_BYTES) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return res.status(413).json({
+        error: 'Episode host does not support chunked downloads for files over 24 MB. Download the MP3 directly and upload it instead.',
+      });
+    }
+
+    res.status(response.status === 206 ? 206 : 200);
+    res.setHeader('Content-Type', response.headers.get('content-type') || 'audio/mpeg');
+    if (contentLength > 0) res.setHeader('Content-Length', String(contentLength));
+    const contentRange = response.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+    const acceptRanges = response.headers.get('accept-ranges');
+    if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (!response.body) {
+      return res.end();
+    }
+
+    const nodeStream = Readable.fromWeb(response.body);
+    let streamed = 0;
+    const hardLimit = response.status === 206 ? MAX_AUDIO_CHUNK_BYTES + 1024 * 1024 : MAX_SINGLE_AUDIO_BYTES;
+    nodeStream.on('data', (chunk) => {
+      streamed += chunk.length;
+      if (streamed > hardLimit) {
+        nodeStream.destroy(new Error('Audio chunk exceeded streaming safety limit.'));
+      }
+    });
+    nodeStream.on('error', (err) => {
+      console.error('[GET /api/podcast/audio] stream error:', err?.message || err);
+      if (!res.headersSent) res.status(502).json({ error: 'Interrupted while downloading episode audio.' });
+      else res.end();
+    });
+    res.on('close', () => {
+      if (!nodeStream.destroyed) nodeStream.destroy();
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    console.error('[GET /api/podcast/audio] error:', err?.message || err);
+    const status = /Invalid URL|Only http|not allowed|restricted/i.test(err?.message || '') ? 400 : 502;
+    if (!res.headersSent) {
+      res.status(status).json({ error: err?.message || 'Could not stream episode audio.' });
+    }
+  }
+});
+
 // Static assets & SPA fallback
 const distDir = path.join(__dirname, 'dist');
 const publicDir = path.join(__dirname, 'public');
@@ -632,8 +907,11 @@ wss.on('connection', (clientWs) => {
     activeModelIndex = modelIdx;
     const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(sessionApiKey)}`;
 
+    const webSearchEnabled = Boolean(startContext?.webSearchEnabled);
+
     const systemPrompt = buildTutorSystemPrompt({
       ...startContext,
+      webSearchEnabled,
       isVoice: true,
     });
 
@@ -654,6 +932,7 @@ wss.on('connection', (clientWs) => {
               },
             },
           },
+          ...(webSearchEnabled ? { tools: [{ googleSearch: {} }] } : {}),
           inputAudioTranscription: {},
           outputAudioTranscription: {},
           systemInstruction: {
@@ -675,7 +954,7 @@ wss.on('connection', (clientWs) => {
 
       if (msg.setupComplete) {
         setupDone = true;
-        safeSendClient({ type: 'ready', model: modelName });
+        safeSendClient({ type: 'ready', model: modelName, webSearchEnabled });
         return;
       }
 
@@ -689,6 +968,13 @@ wss.on('connection', (clientWs) => {
 
       if (sc.interrupted) {
         safeSendClient({ type: 'interrupted' });
+      }
+
+      if (sc.groundingMetadata) {
+        const sources = extractGroundingSources(sc.groundingMetadata);
+        if (sources.length > 0) {
+          safeSendClient({ type: 'groundingSources', sources });
+        }
       }
 
       if (sc.inputTranscription?.text) {

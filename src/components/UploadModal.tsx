@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   FileAudio,
@@ -7,12 +7,13 @@ import {
   Lock,
   Package,
   RotateCcw,
+  Rss,
   Sparkles,
   StopCircle,
   Upload,
   X,
 } from 'lucide-react';
-import type { TranscriptSentence } from '../types';
+import type { ParsedPodcastFeed, PodcastFeedRecord, TranscriptSentence } from '../types';
 import { extractTranscriptMetadata, formatTime, parseTranscriptInput } from '../lib/transcriptParser';
 import { unpackLectureBundleFile, type UnpackedBundle } from '../lib/lectureBundle';
 import {
@@ -25,14 +26,18 @@ import {
   type PendingTranscribeJob,
   type TranscriptionProgress,
 } from '../lib/chunkedTranscriber';
+import { PodcastFeedPanel } from './PodcastFeedPanel';
+
+export type UploadModalMode = 'create' | 'podcast' | 'import';
 
 interface UploadModalProps {
   isOpen: boolean;
-  initialMode?: 'create' | 'import';
+  initialMode?: UploadModalMode;
   autoResumePending?: boolean;
   isSignedIn: boolean;
   serverAiConfigured: boolean;
   clientApiKey: string;
+  subscribedFeeds: PodcastFeedRecord[];
   onOpenApiKey: () => void;
   onClose: () => void;
   onSaveLecture: (payload: {
@@ -44,6 +49,10 @@ interface UploadModalProps {
     sentences: TranscriptSentence[];
   }) => Promise<void>;
   onImportBundle: (bundle: UnpackedBundle) => Promise<void>;
+  onSubscribeFeed: (feed: ParsedPodcastFeed) => Promise<void>;
+  onToggleAutoCheckFeed: (feedId: string, autoCheck: boolean) => Promise<void>;
+  onUnsubscribeFeed: (feedId: string) => Promise<void>;
+  onMarkEpisodeImported: (feedUrl: string, guid: string) => Promise<void>;
 }
 
 function measureAudioDuration(file: File): Promise<number> {
@@ -71,12 +80,17 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   isSignedIn,
   serverAiConfigured,
   clientApiKey,
+  subscribedFeeds,
   onOpenApiKey,
   onClose,
   onSaveLecture,
   onImportBundle,
+  onSubscribeFeed,
+  onToggleAutoCheckFeed,
+  onUnsubscribeFeed,
+  onMarkEpisodeImported,
 }) => {
-  const [modalMode, setModalMode] = useState<'create' | 'import'>(initialMode);
+  const [modalMode, setModalMode] = useState<UploadModalMode>(initialMode);
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [durationSec, setDurationSec] = useState(0);
   const [title, setTitle] = useState('');
@@ -87,6 +101,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [manualFileName, setManualFileName] = useState('');
   const [autoSentences, setAutoSentences] = useState<TranscriptSentence[]>([]);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [isPodcastBusy, setIsPodcastBusy] = useState(false);
+  const [podcastBusyLabel, setPodcastBusyLabel] = useState<string | undefined>(undefined);
   const [txProgress, setTxProgress] = useState<TranscriptionProgress | null>(null);
   const [resumedBanner, setResumedBanner] = useState<string | null>(null);
 
@@ -101,30 +117,37 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const resumedOnceRef = useRef(false);
 
+  const isLocked = isTranscribing || isPodcastBusy;
+
+  const handlePodcastBusyChange = useCallback((busy: boolean, label?: string) => {
+    setIsPodcastBusy(busy);
+    setPodcastBusyLabel(label);
+  }, []);
+
   useEffect(() => {
-    if (isOpen && !isTranscribing) {
+    if (isOpen && !isLocked) {
       setModalMode(initialMode);
       setError(null);
     }
-  }, [isOpen, initialMode, isTranscribing]);
+  }, [isOpen, initialMode, isLocked]);
 
-  // Guard accidental browser tab close while actively transcribing
+  // Guard accidental browser tab close while actively downloading or transcribing
   useEffect(() => {
-    if (!isTranscribing) return;
+    if (!isLocked) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [isTranscribing]);
+  }, [isLocked]);
 
-  // Block Escape key while modal is locked during transcription
+  // Block Escape key while modal is locked during transcription or podcast download
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (isTranscribing) {
+        if (isLocked) {
           e.preventDefault();
           e.stopPropagation();
         } else {
@@ -134,7 +157,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [isOpen, isTranscribing, onClose]);
+  }, [isOpen, isLocked, onClose]);
 
   const executeJob = async (job: PendingTranscribeJob, file: File) => {
     if (!serverAiConfigured && !clientApiKey) {
@@ -244,9 +267,43 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   if (!isOpen) return null;
 
   const handleRequestClose = () => {
-    // Strictly lock modal while transcribing so user cannot accidentally exit
-    if (isTranscribing) return;
+    // Strictly lock modal while transcribing or downloading a podcast episode
+    if (isLocked) return;
     onClose();
+  };
+
+  const handlePodcastEpisodeReady = async (payload: {
+    audioFile: File;
+    title: string;
+    speaker: string;
+    description: string;
+    durationSec: number;
+    sentences: TranscriptSentence[];
+    autoSaveIfSignedIn: boolean;
+  }) => {
+    if (payload.autoSaveIfSignedIn) {
+      await onSaveLecture({
+        audioFile: payload.audioFile,
+        title: payload.title,
+        speaker: payload.speaker,
+        description: payload.description,
+        durationSec: payload.durationSec,
+        sentences: payload.sentences,
+      });
+      onClose();
+      return;
+    }
+
+    // If user is not signed in yet, populate the ready-to-save form so zero download/transcription work is lost
+    setAudioFile(payload.audioFile);
+    setDurationSec(payload.durationSec);
+    setTitle(payload.title);
+    setSpeaker(payload.speaker);
+    setDescription(payload.description);
+    setTranscriptTab('auto');
+    setAutoSentences(payload.sentences);
+    setResumedBanner('Podcast episode downloaded & transcribed — sign in with Google below to save and listen.');
+    setModalMode('create');
   };
 
   const handleBundlePick = async (file: File | null) => {
@@ -425,15 +482,19 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <h2 className="modal-title">
-              {isTranscribing ? 'Transcribing Lecture...' : 'Add or Import Lecture'}
+              {isTranscribing
+                ? 'Transcribing Lecture...'
+                : isPodcastBusy
+                  ? podcastBusyLabel || 'Importing Podcast...'
+                  : 'Add Lecture or Podcast'}
             </h2>
-            {isTranscribing && (
-              <span className="tx-lock-badge" title="Modal locked while transcription runs">
+            {isLocked && (
+              <span className="tx-lock-badge" title="Modal locked while processing">
                 <Lock size={12} /> Locked
               </span>
             )}
           </div>
-          {!isTranscribing && (
+          {!isLocked && (
             <button
               type="button"
               className="btn btn-icon btn-ghost"
@@ -447,8 +508,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
         <div className="modal-body">
           {/* Mode Switcher */}
-          {!isTranscribing && (
-            <div className="segmented-control" style={{ alignSelf: 'flex-start' }}>
+          {!isLocked && (
+            <div className="segmented-control modal-mode-tabs" style={{ alignSelf: 'flex-start' }}>
               <button
                 id="btn-mode-new-mp3"
                 type="button"
@@ -459,7 +520,19 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 }}
               >
                 <FileAudio size={13} />
-                <span>New MP3</span>
+                <span>MP3</span>
+              </button>
+              <button
+                id="btn-mode-podcasts"
+                type="button"
+                className={`seg-btn ${modalMode === 'podcast' ? 'active' : ''}`}
+                onClick={() => {
+                  setModalMode('podcast');
+                  setError(null);
+                }}
+              >
+                <Rss size={13} />
+                <span>Podcasts</span>
               </button>
               <button
                 id="btn-mode-import-bundle"
@@ -471,12 +544,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 }}
               >
                 <Package size={13} />
-                <span>Import Bundle (.zip)</span>
+                <span>Bundle (.zip)</span>
               </button>
             </div>
           )}
 
-          {resumedBanner && (
+          {resumedBanner && modalMode !== 'podcast' && (
             <div
               style={{
                 padding: '9px 12px',
@@ -491,9 +564,23 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             </div>
           )}
 
-          {error && <div className="error-inline">{error}</div>}
+          {error && modalMode !== 'podcast' && <div className="error-inline">{error}</div>}
 
-          {modalMode === 'import' ? (
+          {modalMode === 'podcast' ? (
+            <PodcastFeedPanel
+              subscribedFeeds={subscribedFeeds}
+              isSignedIn={isSignedIn}
+              serverAiConfigured={serverAiConfigured}
+              clientApiKey={clientApiKey}
+              onOpenApiKey={onOpenApiKey}
+              onSubscribeFeed={onSubscribeFeed}
+              onToggleAutoCheck={onToggleAutoCheckFeed}
+              onUnsubscribeFeed={onUnsubscribeFeed}
+              onMarkEpisodeImported={onMarkEpisodeImported}
+              onEpisodeReady={handlePodcastEpisodeReady}
+              onBusyChange={handlePodcastBusyChange}
+            />
+          ) : modalMode === 'import' ? (
             <div>
               <span className="field-label">Select a .lectura.zip file exported from another device</span>
               <label className={`dropzone ${unpackedBundle ? 'has-file' : ''}`} style={{ display: 'block' }}>
@@ -770,34 +857,44 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           )}
         </div>
 
-        <div className="modal-footer">
-          {!isTranscribing && (
-            <button type="button" className="btn btn-secondary" onClick={handleRequestClose}>
-              Cancel
+        {modalMode === 'podcast' ? (
+          !isLocked && (
+            <div className="modal-footer">
+              <button type="button" className="btn btn-secondary" onClick={handleRequestClose}>
+                Done
+              </button>
+            </div>
+          )
+        ) : (
+          <div className="modal-footer">
+            {!isLocked && (
+              <button type="button" className="btn btn-secondary" onClick={handleRequestClose}>
+                Cancel
+              </button>
+            )}
+            <button
+              id="btn-save-lecture"
+              type="button"
+              className="btn btn-primary"
+              disabled={!canSubmit}
+              onClick={() => void handleSave()}
+            >
+              {isTranscribing
+                ? `Transcribing (${txProgress?.percent ?? 0}%)...`
+                : isSaving
+                  ? modalMode === 'import'
+                    ? 'Importing...'
+                    : 'Saving...'
+                  : modalMode === 'import'
+                    ? isSignedIn
+                      ? 'Import & Open Lecture'
+                      : 'Sign in with Google & Import'
+                    : isSignedIn
+                      ? 'Save & Open Lecture'
+                      : 'Sign in with Google & Save'}
             </button>
-          )}
-          <button
-            id="btn-save-lecture"
-            type="button"
-            className="btn btn-primary"
-            disabled={!canSubmit}
-            onClick={() => void handleSave()}
-          >
-            {isTranscribing
-              ? `Transcribing (${txProgress?.percent ?? 0}%)...`
-              : isSaving
-                ? modalMode === 'import'
-                  ? 'Importing...'
-                  : 'Saving...'
-                : modalMode === 'import'
-                  ? isSignedIn
-                    ? 'Import & Open Lecture'
-                    : 'Sign in with Google & Import'
-                  : isSignedIn
-                    ? 'Save & Open Lecture'
-                    : 'Sign in with Google & Save'}
-          </button>
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

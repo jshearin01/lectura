@@ -11,6 +11,7 @@ export interface PersistedPlaybackState {
   spoilerMode: SpoilerMode;
   tutorStyle: TutorStyle;
   interactionMode: InteractionMode;
+  webSearchEnabled: boolean;
   positionsByLecture: Record<string, number>;
   updatedAt: number;
 }
@@ -23,6 +24,7 @@ const DEFAULT_STATE: PersistedPlaybackState = {
   spoilerMode: 'no-spoilers',
   tutorStyle: 'concise',
   interactionMode: 'live',
+  webSearchEnabled: false,
   positionsByLecture: {},
   updatedAt: 0,
 };
@@ -44,6 +46,7 @@ export function loadPersistedPlayback(): PersistedPlaybackState {
       tutorStyle:
         parsed.tutorStyle === 'socratic' || parsed.tutorStyle === 'deep-dive' ? parsed.tutorStyle : 'concise',
       interactionMode: parsed.interactionMode === 'chat' ? 'chat' : 'live',
+      webSearchEnabled: Boolean(parsed.webSearchEnabled),
       positionsByLecture:
         parsed.positionsByLecture && typeof parsed.positionsByLecture === 'object'
           ? parsed.positionsByLecture

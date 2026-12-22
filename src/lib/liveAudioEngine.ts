@@ -1,4 +1,4 @@
-import type { SpoilerMode, TranscriptSentence, TutorStyle } from '../types';
+import type { GroundingSource, SpoilerMode, TranscriptSentence, TutorStyle } from '../types';
 
 export interface LiveSessionContext {
   lectureTitle: string;
@@ -8,6 +8,7 @@ export interface LiveSessionContext {
   currentTimeSec: number;
   spoilerMode: SpoilerMode;
   tutorStyle: TutorStyle;
+  webSearchEnabled?: boolean;
   priorThreadsSummary: string;
   voiceName?: string;
   apiKey?: string;
@@ -17,6 +18,7 @@ export interface LiveEngineCallbacks {
   onStatusChange: (status: 'idle' | 'connecting' | 'listening' | 'speaking' | 'error') => void;
   onInputTranscript: (delta: string) => void;
   onOutputTranscript: (delta: string) => void;
+  onGroundingSources?: (sources: GroundingSource[]) => void;
   onTurnComplete: () => void;
   onInterrupted: () => void;
   onLevelChange: (inputLevel: number, outputLevel: number) => void;
@@ -183,6 +185,11 @@ export class GeminiLiveVoiceEngine {
 
         if (msg.type === 'outputTranscript' && typeof msg.text === 'string') {
           this.callbacks.onOutputTranscript(msg.text);
+          return;
+        }
+
+        if (msg.type === 'groundingSources' && Array.isArray(msg.sources)) {
+          this.callbacks.onGroundingSources?.(msg.sources as GroundingSource[]);
           return;
         }
 

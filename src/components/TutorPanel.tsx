@@ -2,8 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Bookmark,
   BookmarkCheck,
+  ExternalLink,
   Eye,
   EyeOff,
+  Globe,
   History,
   MessageSquare,
   Mic,
@@ -18,6 +20,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type {
+  GroundingSource,
   InteractionMode,
   LectureRecord,
   QaMessage,
@@ -40,6 +43,7 @@ interface TutorPanelProps {
   spoilerMode: SpoilerMode;
   tutorStyle: TutorStyle;
   interactionMode: InteractionMode;
+  webSearchEnabled: boolean;
   activeMessages: QaMessage[];
   activeThreadId: string | null;
   activeThreadSaved: boolean;
@@ -49,6 +53,7 @@ interface TutorPanelProps {
   onSpoilerModeChange: (mode: SpoilerMode) => void;
   onTutorStyleChange: (style: TutorStyle) => void;
   onInteractionModeChange: (mode: InteractionMode) => void;
+  onWebSearchEnabledChange: (enabled: boolean) => void;
   onLiveActiveChange: (active: boolean) => void;
   onPauseLecture: () => void;
   onResumeLecture: () => void;
@@ -79,6 +84,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   spoilerMode,
   tutorStyle,
   interactionMode,
+  webSearchEnabled,
   activeMessages,
   activeThreadId,
   activeThreadSaved,
@@ -88,6 +94,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   onSpoilerModeChange,
   onTutorStyleChange,
   onInteractionModeChange,
+  onWebSearchEnabledChange,
   onLiveActiveChange,
   onPauseLecture,
   onResumeLecture,
@@ -122,6 +129,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const liveEngineRef = useRef<GeminiLiveVoiceEngine | null>(null);
   const liveInputAccRef = useRef('');
   const liveOutputAccRef = useRef('');
+  const liveSourcesRef = useRef<GroundingSource[]>([]);
   const prevAutoStartNonceRef = useRef(liveAutoStartNonce);
 
   const currentSentence = lecture.sentences[currentSentenceIndex] || null;
@@ -223,8 +231,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const flushLiveTurnToThread = async () => {
     const userText = liveInputAccRef.current.trim();
     const assistantText = liveOutputAccRef.current.trim();
+    const sources = liveSourcesRef.current.slice(0, 5);
     liveInputAccRef.current = '';
     liveOutputAccRef.current = '';
+    liveSourcesRef.current = [];
     setLiveInputDraft('');
     setLiveOutputDraft('');
 
@@ -246,6 +256,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
         text: assistantText,
         mode: 'live',
         createdAt: now + 1,
+        ...(sources.length > 0 ? { sources } : {}),
       });
     }
     if (batch.length > 0) {
@@ -266,6 +277,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
     liveInputAccRef.current = '';
     liveOutputAccRef.current = '';
+    liveSourcesRef.current = [];
     setLiveInputDraft('');
     setLiveOutputDraft('');
 
@@ -280,6 +292,17 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       onOutputTranscript: (delta) => {
         liveOutputAccRef.current += delta;
         setLiveOutputDraft(liveOutputAccRef.current);
+      },
+      onGroundingSources: (sources) => {
+        const merged = [...liveSourcesRef.current];
+        const seen = new Set(merged.map((s) => s.uri));
+        for (const s of sources) {
+          if (!seen.has(s.uri)) {
+            seen.add(s.uri);
+            merged.push(s);
+          }
+        }
+        liveSourcesRef.current = merged.slice(0, 5);
       },
       onTurnComplete: () => {
         void flushLiveTurnToThread();
@@ -314,6 +337,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       currentTimeSec,
       spoilerMode,
       tutorStyle,
+      webSearchEnabled,
       priorThreadsSummary,
       voiceName: 'Aoede',
       apiKey: clientApiKey || undefined,
@@ -332,6 +356,18 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     const next = !liveMuted;
     setLiveMuted(next);
     liveEngineRef.current?.setMuted(next);
+  };
+
+  const handleToggleWebSearch = () => {
+    const next = !webSearchEnabled;
+    onWebSearchEnabledChange(next);
+    if (isLiveRunning) {
+      onNotify(
+        next
+          ? 'Web Search enabled — restart Live Voice to activate it in this call.'
+          : 'Web Search turned off — restart Live Voice to apply to this call.'
+      );
+    }
   };
 
   const sendChatQuestion = async (questionText: string, forceSpeak = false) => {
@@ -377,6 +413,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           currentTimeSec,
           spoilerMode,
           tutorStyle,
+          webSearchEnabled,
           priorThreadsSummary,
           messages: activeMessages,
           userMessage: trimmed,
@@ -388,12 +425,14 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
         throw new Error(data?.error || 'Tutor request failed.');
       }
 
+      const sources: GroundingSource[] = Array.isArray(data.sources) ? data.sources : [];
       const assistantMsg: QaMessage = {
         id: `a-${Date.now()}`,
         role: 'assistant',
         text: data.reply,
         mode: 'chat',
         createdAt: Date.now(),
+        ...(sources.length > 0 ? { sources } : {}),
       };
 
       await onAppendMessages([userMsg, assistantMsg], 'chat');
@@ -550,6 +589,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             <span className="mobile-anchor-pills">
               · {spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full'} ·{' '}
               {tutorStyle === 'concise' ? 'Concise' : tutorStyle === 'socratic' ? 'Socratic' : 'Deep'}
+              {webSearchEnabled ? ' · Web' : ''}
             </span>
           </span>
 
@@ -619,6 +659,22 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               </button>
             ))}
           </div>
+
+          <button
+            id="btn-toggle-web-search"
+            type="button"
+            className={`web-search-toggle ${webSearchEnabled ? 'active' : ''}`}
+            onClick={handleToggleWebSearch}
+            aria-pressed={webSearchEnabled}
+            title={
+              webSearchEnabled
+                ? 'Live Voice and Chat can search Google for external facts & background context'
+                : 'Allow Live Voice and Chat to optionally search Google for outside context'
+            }
+          >
+            <Globe size={13} />
+            <span>Web Search: {webSearchEnabled ? 'On' : 'Off'}</span>
+          </button>
         </div>
       </div>
 
@@ -829,7 +885,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   {liveError ? (
                     <span style={{ color: 'var(--danger)' }}>{liveError}</span>
                   ) : isLiveRunning ? (
-                    `Anchored at S#${currentSentenceIndex + 1} (${spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full Context'})`
+                    `Anchored at S#${currentSentenceIndex + 1} (${spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full Context'}${webSearchEnabled ? ' · Web Search' : ''})`
+                  ) : webSearchEnabled ? (
+                    'Hands-free voice Q&A with live Google Search grounding.'
                   ) : (
                     'Hands-free voice Q&A anchored to your exact timestamp.'
                   )}
@@ -891,6 +949,24 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 {activeMessages.map((msg) => (
                   <div key={msg.id} className={`msg-bubble ${msg.role}`}>
                     <div>{msg.text}</div>
+                    {msg.role === 'assistant' && msg.sources && msg.sources.length > 0 && (
+                      <div className="msg-sources" aria-label="Web search sources">
+                        {msg.sources.map((src) => (
+                          <a
+                            key={src.uri}
+                            href={src.uri}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="source-chip"
+                            title={src.title}
+                          >
+                            <Globe size={11} />
+                            <span>{src.title}</span>
+                            <ExternalLink size={10} />
+                          </a>
+                        ))}
+                      </div>
+                    )}
                     <div className="msg-footer">
                       <span>{msg.role === 'user' ? 'You' : 'Lectura Tutor'}</span>
                       {msg.role === 'assistant' && (

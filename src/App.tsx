@@ -4,6 +4,8 @@ import { BookOpen, Play, Share2, Sparkles, Upload, X } from 'lucide-react';
 import type {
   InteractionMode,
   LectureRecord,
+  ParsedPodcastFeed,
+  PodcastFeedRecord,
   QaMessage,
   QaThreadRecord,
   SpoilerMode,
@@ -13,7 +15,9 @@ import type {
 import {
   auth,
   createLectureDoc,
+  createPodcastFeedDoc,
   deleteLectureDoc,
+  deletePodcastFeedDoc,
   deleteQaThreadDoc,
   getStandaloneAuthUrl,
   isEmbeddedIframe,
@@ -23,8 +27,10 @@ import {
   signInWithGoogle,
   signOutUser,
   subscribeUserLectures,
+  subscribeUserPodcastFeeds,
   subscribeUserThreads,
   updateLectureProgress,
+  updatePodcastFeedDoc,
 } from './lib/firebase';
 import { deleteAudioBlob, getAudioBlob, listCachedAudioIds, saveAudioBlob } from './lib/audioCache';
 import { loadDemoLecture } from './lib/demoLecture';
@@ -38,13 +44,14 @@ import {
   type PersistedPlaybackState,
 } from './lib/playbackPersistence';
 import { loadPendingTranscribeJob } from './lib/chunkedTranscriber';
+import { loadLocalPodcastFeeds, saveLocalPodcastFeeds } from './lib/podcastClient';
 import { Header } from './components/Header';
 import { AudioPlayer } from './components/AudioPlayer';
 import { MobilePlayerDock } from './components/MobilePlayerDock';
 import { TranscriptView } from './components/TranscriptView';
 import { TutorPanel } from './components/TutorPanel';
 import { LibraryModal } from './components/LibraryModal';
-import { UploadModal } from './components/UploadModal';
+import { UploadModal, type UploadModalMode } from './components/UploadModal';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { ExportModal } from './components/ExportModal';
 
@@ -75,6 +82,8 @@ export default function App() {
   const [demoLecture, setDemoLecture] = useState<LectureRecord | null>(null);
   const [userLectures, setUserLectures] = useState<LectureRecord[]>([]);
   const [userThreads, setUserThreads] = useState<QaThreadRecord[]>([]);
+  const [userPodcastFeeds, setUserPodcastFeeds] = useState<PodcastFeedRecord[]>([]);
+  const [localPodcastFeeds, setLocalPodcastFeeds] = useState<PodcastFeedRecord[]>(() => loadLocalPodcastFeeds());
   const [activeLectureId, setActiveLectureId] = useState<string>(initialSaved.lectureId);
   const [cachedAudioIds, setCachedAudioIds] = useState<Set<string>>(new Set());
 
@@ -110,6 +119,7 @@ export default function App() {
   const [spoilerMode, setSpoilerMode] = useState<SpoilerMode>(initialSaved.spoilerMode);
   const [tutorStyle, setTutorStyle] = useState<TutorStyle>(initialSaved.tutorStyle);
   const [interactionMode, setInteractionMode] = useState<InteractionMode>(initialSaved.interactionMode);
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(initialSaved.webSearchEnabled);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [draftMessages, setDraftMessages] = useState<QaMessage[]>([]);
   const [draftAnchor, setDraftAnchor] = useState<{ timeSec: number; sentenceIndex: number; text: string } | null>(null);
@@ -121,7 +131,7 @@ export default function App() {
   const [mobileView, setMobileView] = useState<'transcript' | 'tutor'>('transcript');
   const [isLibraryOpen, setIsLibraryOpen] = useState(false);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
-  const [uploadInitialMode, setUploadInitialMode] = useState<'create' | 'import'>('create');
+  const [uploadInitialMode, setUploadInitialMode] = useState<UploadModalMode>('create');
   const [autoResumePendingTx, setAutoResumePendingTx] = useState(false);
   const [exportLectureTarget, setExportLectureTarget] = useState<LectureRecord | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -156,11 +166,21 @@ export default function App() {
         spoilerMode: overrides?.spoilerMode ?? spoilerMode,
         tutorStyle: overrides?.tutorStyle ?? tutorStyle,
         interactionMode: overrides?.interactionMode ?? interactionMode,
+        webSearchEnabled: overrides?.webSearchEnabled ?? webSearchEnabled,
         positionsByLecture: positionsMapRef.current,
         updatedAt: Date.now(),
       });
     },
-    [activeLectureId, currentTimeSec, isPlaying, playbackRate, spoilerMode, tutorStyle, interactionMode]
+    [
+      activeLectureId,
+      currentTimeSec,
+      isPlaying,
+      playbackRate,
+      spoilerMode,
+      tutorStyle,
+      interactionMode,
+      webSearchEnabled,
+    ]
   );
 
   useEffect(() => {
@@ -190,7 +210,7 @@ export default function App() {
   // Persist user preferences when toggled
   useEffect(() => {
     persistSnapshot();
-  }, [playbackRate, spoilerMode, tutorStyle, interactionMode]);
+  }, [playbackRate, spoilerMode, tutorStyle, interactionMode, webSearchEnabled]);
 
   // Auto-open Upload Modal and resume any interrupted MP3 transcription on refresh/reopen
   useEffect(() => {
@@ -279,18 +299,22 @@ export default function App() {
 
     let unsubLectures: (() => void) | null = null;
     let unsubThreads: (() => void) | null = null;
+    let unsubPodcasts: (() => void) | null = null;
 
     const unsubAuth = onAuthStateChanged(auth, (u) => {
       unsubLectures?.();
       unsubThreads?.();
+      unsubPodcasts?.();
       unsubLectures = null;
       unsubThreads = null;
+      unsubPodcasts = null;
       setUser(u);
       setAuthResolved(true);
 
       if (!u) {
         setUserLectures([]);
         setUserThreads([]);
+        setUserPodcastFeeds([]);
         setLecturesHydrated(true);
         return;
       }
@@ -312,14 +336,115 @@ export default function App() {
         (items) => setUserThreads(items),
         () => showToast('Unable to sync Q&A markers right now.')
       );
+      unsubPodcasts = subscribeUserPodcastFeeds(
+        u.uid,
+        (items) => setUserPodcastFeeds(items),
+        () => {}
+      );
     });
 
     return () => {
       unsubAuth();
       unsubLectures?.();
       unsubThreads?.();
+      unsubPodcasts?.();
     };
   }, [showToast]);
+
+  const subscribedFeeds = user ? userPodcastFeeds : localPodcastFeeds;
+
+  const handleSubscribePodcastFeed = useCallback(
+    async (feed: ParsedPodcastFeed) => {
+      const existing = subscribedFeeds.find((f) => f.feedUrl === feed.feedUrl);
+      if (existing) {
+        showToast(`Already subscribed to ${feed.title}.`);
+        return;
+      }
+      const id = `pod-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const now = Date.now();
+      if (user) {
+        await createPodcastFeedDoc(user.uid, {
+          id,
+          feedUrl: feed.feedUrl,
+          title: feed.title,
+          author: feed.author,
+          artworkUrl: feed.artworkUrl,
+          autoCheck: true,
+          importedGuids: [],
+        });
+      } else {
+        const next: PodcastFeedRecord[] = [
+          {
+            id,
+            ownerId: 'local',
+            feedUrl: feed.feedUrl,
+            title: feed.title,
+            author: feed.author,
+            artworkUrl: feed.artworkUrl,
+            autoCheck: true,
+            importedGuids: [],
+            lastCheckedAtMs: now,
+            createdAtMs: now,
+            updatedAtMs: now,
+          },
+          ...localPodcastFeeds,
+        ];
+        setLocalPodcastFeeds(next);
+        saveLocalPodcastFeeds(next);
+      }
+      showToast(`Subscribed to ${feed.title}!`);
+    },
+    [subscribedFeeds, user, localPodcastFeeds, showToast]
+  );
+
+  const handleToggleAutoCheckFeed = useCallback(
+    async (feedId: string, autoCheck: boolean) => {
+      if (user) {
+        await updatePodcastFeedDoc(feedId, { autoCheck });
+      } else {
+        const next = localPodcastFeeds.map((f) => (f.id === feedId ? { ...f, autoCheck, updatedAtMs: Date.now() } : f));
+        setLocalPodcastFeeds(next);
+        saveLocalPodcastFeeds(next);
+      }
+      showToast(autoCheck ? 'Auto-check enabled for new episodes.' : 'Auto-check paused for this feed.');
+    },
+    [user, localPodcastFeeds, showToast]
+  );
+
+  const handleUnsubscribePodcastFeed = useCallback(
+    async (feedId: string) => {
+      if (user) {
+        await deletePodcastFeedDoc(feedId);
+      } else {
+        const next = localPodcastFeeds.filter((f) => f.id !== feedId);
+        setLocalPodcastFeeds(next);
+        saveLocalPodcastFeeds(next);
+      }
+      showToast('Removed podcast feed.');
+    },
+    [user, localPodcastFeeds, showToast]
+  );
+
+  const handleMarkEpisodeImported = useCallback(
+    async (feedUrl: string, guid: string) => {
+      const sub = subscribedFeeds.find((f) => f.feedUrl === feedUrl);
+      if (!sub || sub.importedGuids.includes(guid)) return;
+      const nextGuids = [...sub.importedGuids, guid].slice(-200);
+      if (user) {
+        await updatePodcastFeedDoc(sub.id, {
+          importedGuids: nextGuids,
+          lastCheckedAtMs: Date.now(),
+        });
+      } else {
+        const next = localPodcastFeeds.map((f) =>
+          f.id === sub.id ? { ...f, importedGuids: nextGuids, lastCheckedAtMs: Date.now(), updatedAtMs: Date.now() } : f
+        );
+        setLocalPodcastFeeds(next);
+        saveLocalPodcastFeeds(next);
+      }
+    },
+    [subscribedFeeds, user, localPodcastFeeds]
+  );
 
   // Wait for Firestore hydration before falling back if last played lecture was a synced user lecture
   const isWaitingForSavedLecture =
@@ -1167,6 +1292,7 @@ export default function App() {
             spoilerMode={spoilerMode}
             tutorStyle={tutorStyle}
             interactionMode={interactionMode}
+            webSearchEnabled={webSearchEnabled}
             activeMessages={activeMessages}
             activeThreadId={activeThreadId}
             activeThreadSaved={Boolean(activeSavedThread)}
@@ -1176,6 +1302,7 @@ export default function App() {
             onSpoilerModeChange={setSpoilerMode}
             onTutorStyleChange={setTutorStyle}
             onInteractionModeChange={setInteractionMode}
+            onWebSearchEnabledChange={setWebSearchEnabled}
             onLiveActiveChange={setIsLiveActive}
             onPauseLecture={pauseLecture}
             onResumeLecture={resumeLecture}
@@ -1246,6 +1373,7 @@ export default function App() {
         isSignedIn={Boolean(user)}
         serverAiConfigured={serverAiConfigured}
         clientApiKey={clientApiKey}
+        subscribedFeeds={subscribedFeeds}
         onOpenApiKey={() => setIsApiKeyOpen(true)}
         onClose={() => {
           setAutoResumePendingTx(false);
@@ -1253,6 +1381,10 @@ export default function App() {
         }}
         onSaveLecture={handleSaveUploadedLecture}
         onImportBundle={handleImportBundle}
+        onSubscribeFeed={handleSubscribePodcastFeed}
+        onToggleAutoCheckFeed={handleToggleAutoCheckFeed}
+        onUnsubscribeFeed={handleUnsubscribePodcastFeed}
+        onMarkEpisodeImported={handleMarkEpisodeImported}
       />
 
       <ExportModal

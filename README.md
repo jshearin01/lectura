@@ -30,9 +30,9 @@ Lectura follows your audio sentence by sentence so an AI tutor always knows ever
 
 ## How a Study Session Works
 
-1. **Load a recording:** Pick any MP3 lecture or talk. Bring your own transcript (`.txt`, `.md`, `.srt`, `.vtt`, or `.json`) or let Lectura transcribe it automatically with timestamps—even long recordings, with live progress and automatic resume if you refresh.
+1. **Load a lecture or podcast:** Pick an MP3, paste any podcast RSS feed URL (or search by show name), or bring your own transcript (`.txt`, `.md`, `.srt`, `.vtt`, or `.json`). Podcast episodes with published transcripts import in seconds; others download and auto-transcribe in parallel with live progress.
 2. **Listen & follow along:** Each sentence highlights in real time. Tap any sentence to rehear a tricky point, or adjust playback speed on the fly.
-3. **Pause & interrupt anytime:** Tap **Ask AI** the moment something loses you. Talk back and forth out loud (hands-free) or type—your tutor already knows everything covered up to that exact second, and keeps **No Spoilers** on by default so it won't ruin what comes later.
+3. **Pause & interrupt anytime:** Tap **Ask AI** the moment something loses you. Talk back and forth out loud (hands-free) or type—your tutor already knows everything covered up to that exact second, keeps **No Spoilers** on by default, and can optionally use live **Web Search** to verify outside facts and papers.
 4. **Resume right where you left off:** Tap **Resume** to pick up playback seamlessly, with your Q&A pinned on the timeline for later review. Reopen the app anytime and it returns straight to your last lecture and timestamp.
 
 ---
@@ -43,11 +43,13 @@ Lectura follows your audio sentence by sentence so an AI tutor always knows ever
 - **No Spoilers vs. Full Context Toggle:**
   - **No Spoilers:** Strictly grounds replies in sentences `1..N` (what you've heard so far) and lets you know if the speaker answers your question later.
   - **Full Context:** Connects concepts across the entire lecture.
-- **Live Voice & Voice/Text Chat:**
+- **Live Voice, Voice/Text Chat & Optional Web Search Grounding:**
   - **Live Voice (`gemini-4-live`):** Full-duplex 16 kHz mic capture and 24 kHz spoken responses with natural barge-in interruption and live captions over `/ws/live`.
   - **Voice & Text Chat (`gemini-3.8-flash` + Gemini TTS):** Push-to-talk speech input, typed chat, spoken replies, and switchable tutor styles (**Concise**, **Socratic**, **Deep Dive**).
-- **Fast Resumable Transcription & Script Import:** Long MP3s transcribe in parallel with live percentage/ETA progress, modal protection, and checkpoint resume across refreshes—or attach an existing script to skip transcription entirely.
-- **Easy Transfer Between Devices + Cloud Sync:** Sync transcripts, listening progress, and timeline Q&A bookmarks via Google Sign-In, or export/import a single packaged `.lectura.zip` file to move an MP3 and transcript straight to your phone.
+  - **Optional Web Search Grounding:** Toggle **Web Search** on or off in the tutor panel (persisted across reloads) so Live Voice and Chat can query Google Search for external context, papers, and recent facts—with clickable source chips—while still respecting No Spoilers.
+- **Podcast RSS Feeds & Auto-Download/Transcribe:** Search by podcast name or paste any public/private RSS feed URL, subscribe with optional auto-check for new episodes, stream episodes directly to your device, import Podcasting 2.0 `<podcast:transcript>` files instantly when present, or auto-transcribe via Lectura's parallel chunked transcriber.
+- **Fast Resumable Transcription & Script Import:** Long MP3s transcribe in parallel with live percentage/ETA progress, modal lock, and checkpoint resume across refreshes—or attach an existing script to skip transcription entirely.
+- **Easy Transfer Between Devices + Cloud Sync:** Sync transcripts, subscribed podcast feeds, listening progress, and timeline Q&A bookmarks via Google Sign-In, or export/import a single packaged `.lectura.zip` file to move an MP3 and transcript straight to your phone.
 - **Auto-Resume on Refresh / Reopen:** Remembers your last played lecture, exact timestamp, playback speed, and tutor preferences automatically.
 
 ---

@@ -157,6 +157,73 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PodcastFeed": {
+      "title": "Podcast Feed",
+      "description": "A user-owned subscribed podcast RSS feed with auto-check preference and imported episode GUID tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the feed subscriber.",
+          "maxLength": 128
+        },
+        "feedUrl": {
+          "type": "string",
+          "description": "Canonical RSS/Atom feed URL for the podcast.",
+          "maxLength": 1000
+        },
+        "title": {
+          "type": "string",
+          "description": "Podcast show title.",
+          "maxLength": 200
+        },
+        "author": {
+          "type": "string",
+          "description": "Podcast host or publisher name.",
+          "maxLength": 120
+        },
+        "artworkUrl": {
+          "type": "string",
+          "description": "Optional podcast cover artwork URL.",
+          "maxLength": 1000
+        },
+        "autoCheck": {
+          "type": "boolean",
+          "description": "Whether to automatically check this feed for new episodes when opening Podcasts."
+        },
+        "importedGuidsJson": {
+          "type": "string",
+          "description": "JSON-serialized array of episode GUIDs already imported into the user's library.",
+          "maxLength": 60000
+        },
+        "lastCheckedAtMs": {
+          "type": "integer",
+          "description": "Unix timestamp in milliseconds of the last episode check."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when the user subscribed to this feed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when the feed record was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "feedUrl",
+        "title",
+        "author",
+        "artworkUrl",
+        "autoCheck",
+        "importedGuidsJson",
+        "lastCheckedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -167,6 +234,10 @@
     "/qaThreads/{threadId}": {
       "schema": "QaThread",
       "description": "User-owned Q&A conversation threads anchored to lecture timestamps."
+    },
+    "/podcastFeeds/{feedId}": {
+      "schema": "PodcastFeed",
+      "description": "User-owned subscribed podcast RSS feeds and imported episode markers."
     }
   }
 }
