@@ -39,6 +39,7 @@ import { GeminiLiveVoiceEngine } from '../lib/liveAudioEngine';
 interface TutorPanelProps {
   lecture: LectureRecord;
   isVideo: boolean;
+  isFullscreen?: boolean;
   includeVideoFrame: boolean;
   capturedFrame: CapturedVideoFrame | null;
   currentTimeSec: number;
@@ -64,6 +65,7 @@ interface TutorPanelProps {
   onWebSearchEnabledChange: (enabled: boolean) => void;
   onIncludeVideoFrameChange: (enabled: boolean) => void;
   onCaptureVideoFrame: () => CapturedVideoFrame | null;
+  onCloseFullscreenTutor?: () => void;
   onLiveActiveChange: (active: boolean) => void;
   onPauseLecture: () => void;
   onResumeLecture: () => void;
@@ -92,6 +94,7 @@ const VIDEO_STARTER_PROMPTS = [
 export const TutorPanel: React.FC<TutorPanelProps> = ({
   lecture,
   isVideo,
+  isFullscreen = false,
   includeVideoFrame,
   capturedFrame,
   currentTimeSec,
@@ -117,6 +120,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   onWebSearchEnabledChange,
   onIncludeVideoFrameChange,
   onCaptureVideoFrame,
+  onCloseFullscreenTutor,
   onLiveActiveChange,
   onPauseLecture,
   onResumeLecture,
@@ -687,6 +691,18 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               <SlidersHorizontal size={13} />
               <span>Tune</span>
             </button>
+            {isFullscreen && onCloseFullscreenTutor && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                style={{ width: 28, height: 28 }}
+                onClick={onCloseFullscreenTutor}
+                aria-label="Hide AI tutor panel"
+                title="Hide AI tutor panel (stay in fullscreen)"
+              >
+                <X size={16} />
+              </button>
+            )}
           </div>
         </div>
 

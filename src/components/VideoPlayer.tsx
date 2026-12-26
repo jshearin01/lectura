@@ -29,6 +29,8 @@ interface VideoPlayerProps {
   src: string;
   isPlaying: boolean;
   hasMedia: boolean;
+  isFullscreen: boolean;
+  isFullscreenTutorOpen: boolean;
   currentTimeSec: number;
   durationSec: number;
   playbackRate: number;
@@ -41,6 +43,8 @@ interface VideoPlayerProps {
   transcriptCollapsed: boolean;
   osdFeedback?: { label: string; nonce: number } | null;
   onToggleTranscriptCollapsed: () => void;
+  onToggleFullscreen: () => void;
+  onToggleFullscreenTutor: () => void;
   onTogglePlay: () => void;
   onSeek: (timeSec: number) => void;
   onSkip: (deltaSec: number) => void;
@@ -61,6 +65,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   src,
   isPlaying,
   hasMedia,
+  isFullscreen,
+  isFullscreenTutorOpen,
   currentTimeSec,
   durationSec,
   playbackRate,
@@ -73,6 +79,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   transcriptCollapsed,
   osdFeedback,
   onToggleTranscriptCollapsed,
+  onToggleFullscreen,
+  onToggleFullscreenTutor,
   onTogglePlay,
   onSeek,
   onSkip,
@@ -87,13 +95,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onEnded,
   onSeeked,
 }) => {
-  const stageRef = useRef<HTMLDivElement | null>(null);
   const draggingTrackRef = useRef<HTMLDivElement | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const osdTimerRef = useRef<number | null>(null);
 
   const [isMuted, setIsMuted] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPipActive, setIsPipActive] = useState(false);
   const [showFsHud, setShowFsHud] = useState(true);
   const [visibleOsd, setVisibleOsd] = useState<string | null>(null);
@@ -112,22 +118,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       window.clearTimeout(hudTimerRef.current);
       hudTimerRef.current = null;
     }
-    if (isFullscreen && isPlaying && !draggingTrackRef.current) {
+    if (isFullscreen && isPlaying && !isFullscreenTutorOpen && !draggingTrackRef.current) {
       hudTimerRef.current = window.setTimeout(() => {
         setShowFsHud(false);
       }, 2800);
     }
-  }, [isFullscreen, isPlaying]);
-
-  useEffect(() => {
-    const onFsChange = () => {
-      const fs = Boolean(document.fullscreenElement);
-      setIsFullscreen(fs);
-      setShowFsHud(true);
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
+  }, [isFullscreen, isPlaying, isFullscreenTutorOpen]);
 
   useEffect(() => {
     if (!isFullscreen) {
@@ -138,7 +134,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setShowFsHud(true);
       return;
     }
-    if (!isPlaying) {
+    if (!isPlaying || isFullscreenTutorOpen) {
       if (hudTimerRef.current !== null) {
         window.clearTimeout(hudTimerRef.current);
         hudTimerRef.current = null;
@@ -152,7 +148,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         window.clearTimeout(hudTimerRef.current);
       }
     };
-  }, [isFullscreen, isPlaying, pokeFsHud]);
+  }, [isFullscreen, isPlaying, isFullscreenTutorOpen, pokeFsHud]);
 
   // Flash transient OSD pill on keyboard seek/speed shortcuts and wake fullscreen HUD
   useEffect(() => {
@@ -192,24 +188,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!video) return;
     video.muted = !video.muted;
     setIsMuted(video.muted);
-  };
-
-  const toggleFullscreen = async () => {
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-        return;
-      }
-      const target = stageRef.current || videoRef.current;
-      if (target?.requestFullscreen) {
-        await target.requestFullscreen();
-      } else {
-        const webkitVideo = videoRef.current as unknown as { webkitEnterFullscreen?: () => void } | null;
-        webkitVideo?.webkitEnterFullscreen?.();
-      }
-    } catch {
-      // ignore unsupported fullscreen errors
-    }
   };
 
   const togglePip = async () => {
@@ -270,7 +248,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
-  const renderTimelinePins = (exitFullscreenOnSelect: boolean) =>
+  const renderTimelinePins = () =>
     threads.map((thread) => {
       const leftPct = Math.max(1, Math.min(99, (thread.anchorTimeSec / safeDuration) * 100));
       return (
@@ -283,9 +261,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           aria-label={`Jump to Q&A marker at ${formatTime(thread.anchorTimeSec)}`}
           onClick={(e) => {
             e.stopPropagation();
-            if (exitFullscreenOnSelect && document.fullscreenElement) {
-              void document.exitFullscreen().catch(() => {});
-            }
             onSelectThreadPin(thread);
           }}
         />
@@ -299,7 +274,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     >
       {/* Video Cinema Stage (visible on both desktop and mobile) */}
       <div
-        ref={stageRef}
         className={`video-stage ${transcriptCollapsed ? 'expanded' : ''} ${!hasMedia ? 'no-media' : ''} ${
           isFullscreen && !showFsHud ? 'fs-hud-hidden' : ''
         }`}
@@ -320,7 +294,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             if (hasMedia) onTogglePlay();
           }}
           onDoubleClick={() => {
-            if (hasMedia) void toggleFullscreen();
+            if (hasMedia) onToggleFullscreen();
           }}
           onLoadedMetadata={onLoadedMetadata}
           onTimeUpdate={onTimeUpdate}
@@ -365,7 +339,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               className="video-overlay-icon-btn"
               onClick={(e) => {
                 e.stopPropagation();
-                void toggleFullscreen();
+                onToggleFullscreen();
               }}
               aria-label="Fullscreen"
               title="Fullscreen (F)"
@@ -406,7 +380,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <div className="timeline-track fs-timeline-track">
                 <div className="timeline-fill" style={{ width: `${pct}%` }} />
                 <div className="timeline-thumb" style={{ left: `${pct}%` }} />
-                {renderTimelinePins(true)}
+                {renderTimelinePins()}
               </div>
             </div>
 
@@ -477,15 +451,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
                 <button
                   type="button"
-                  className="video-overlay-cta"
+                  className={`video-overlay-cta ${isLiveActive ? 'live' : ''}`}
                   onClick={() => {
-                    void document.exitFullscreen().catch(() => {});
-                    onPauseAndAsk();
+                    if (isFullscreenTutorOpen) {
+                      onToggleFullscreenTutor();
+                    } else {
+                      onPauseAndAsk();
+                    }
                   }}
-                  title="Pause video and ask AI tutor (Shortcut: I)"
+                  title={
+                    isFullscreenTutorOpen
+                      ? 'Hide AI Tutor panel'
+                      : 'Pause video and ask AI tutor in fullscreen (Shortcut: I)'
+                  }
                 >
                   <Mic size={14} />
-                  <span>Pause &amp; Ask AI</span>
+                  <span>
+                    {isFullscreenTutorOpen
+                      ? isLiveActive
+                        ? 'Live Tutor (Hide)'
+                        : 'Hide AI Tutor'
+                      : isPlaying
+                        ? 'Pause & Ask AI'
+                        : 'Ask AI'}
+                  </span>
                 </button>
 
                 {supportsPip && (
@@ -503,7 +492,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <button
                   type="button"
                   className="fs-icon-btn"
-                  onClick={() => void toggleFullscreen()}
+                  onClick={onToggleFullscreen}
                   aria-label="Exit fullscreen"
                   title="Exit fullscreen (F / Esc)"
                 >
@@ -608,7 +597,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <div className="timeline-track">
             <div className="timeline-fill" style={{ width: `${pct}%` }} />
             <div className="timeline-thumb" style={{ left: `${pct}%` }} />
-            {renderTimelinePins(false)}
+            {renderTimelinePins()}
           </div>
         </div>
 

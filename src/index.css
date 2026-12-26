@@ -2697,6 +2697,90 @@ a:focus-visible {
   color: #ffffff;
 }
 
+/* Stay-in-Fullscreen Cinema + Side-by-Side AI Tutor Layout */
+.app-shell[data-fullscreen='true'] {
+  background: #0b0a09;
+  padding-top: 0;
+}
+
+.app-shell[data-fullscreen='true'] .top-header,
+.app-shell[data-fullscreen='true'] .notice-banner,
+.app-shell[data-fullscreen='true'] .mobile-tabs,
+.app-shell[data-fullscreen='true'] .mobile-dock,
+.app-shell[data-fullscreen='true'] .lecture-meta-header,
+.app-shell[data-fullscreen='true'] .desktop-resume-bar,
+.app-shell[data-fullscreen='true'] .audio-missing-bar,
+.app-shell[data-fullscreen='true'] .video-controls-body,
+.app-shell[data-fullscreen='true'] .video-mobile-strip,
+.app-shell[data-fullscreen='true'] .transcript-toolbar,
+.app-shell[data-fullscreen='true'] .transcript-scroll {
+  display: none !important;
+}
+
+.app-shell[data-fullscreen='true'] .workspace-grid {
+  display: grid !important;
+  flex: 1;
+  height: 100%;
+  background: #0b0a09;
+}
+
+.app-shell[data-fullscreen='true'] .workspace-grid[data-fs-tutor='closed'] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app-shell[data-fullscreen='true'] .workspace-grid[data-fs-tutor='closed'] .tutor-column {
+  display: none !important;
+}
+
+.app-shell[data-fullscreen='true'] .workspace-grid[data-fs-tutor='open'] {
+  grid-template-columns: minmax(0, 1fr) minmax(350px, 430px);
+}
+
+.app-shell[data-fullscreen='true'] .workspace-grid[data-fs-tutor='open'] .tutor-column {
+  display: flex !important;
+  height: 100%;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.app-shell[data-fullscreen='true'] .lecture-column {
+  display: flex !important;
+  height: 100%;
+  border-right: none;
+  background: #0b0a09;
+}
+
+.app-shell[data-fullscreen='true'] .video-player-card {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  background: #0b0a09;
+  flex: 1;
+  height: 100%;
+}
+
+.app-shell[data-fullscreen='true'] .video-stage {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+  background: #0b0a09;
+}
+
+@media (max-width: 960px) {
+  .app-shell[data-fullscreen='true'] .workspace-grid[data-fs-tutor='open'] {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(210px, 38dvh) minmax(0, 1fr);
+  }
+
+  .app-shell[data-fullscreen='true'] .workspace-grid[data-fs-tutor='open'] .tutor-column {
+    border-left: none;
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+  }
+}
+
+
 
 
 

@@ -121,6 +121,7 @@ export default function App() {
   const userLectures = isFirebaseConfigured ? syncedLectures : localLectures;
 
   // Media playback state (supports both <audio> and <video>)
+  const appShellRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
@@ -143,6 +144,8 @@ export default function App() {
   const [audioSrc, setAudioSrc] = useState<string>('');
   const [activeMediaBlobType, setActiveMediaBlobType] = useState<string>('');
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isFullscreenTutorOpen, setIsFullscreenTutorOpen] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(
     initialSaved.currentTimeSec > 0 ? initialSaved.currentTimeSec : 0
   );
@@ -680,9 +683,41 @@ export default function App() {
     persistSnapshot({ wasPlaying: false });
   }, [getActiveMediaEl, isActiveVideo, handleCaptureVideoFrame, persistSnapshot]);
 
+  useEffect(() => {
+    const onFsChange = () => {
+      const fs = Boolean(document.fullscreenElement);
+      setIsFullscreen(fs);
+      if (!fs) {
+        setIsFullscreenTutorOpen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleVideoFullscreen = useCallback(() => {
+    if (!isActiveVideo) return;
+    try {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+        return;
+      }
+      const target = appShellRef.current || videoRef.current;
+      if (target?.requestFullscreen) {
+        void target.requestFullscreen().catch(() => {});
+      } else {
+        const webkitVideo = videoRef.current as unknown as { webkitEnterFullscreen?: () => void } | null;
+        webkitVideo?.webkitEnterFullscreen?.();
+      }
+    } catch {
+      // ignore unsupported fullscreen errors
+    }
+  }, [isActiveVideo]);
+
   const resumeLecture = useCallback(() => {
     const el = getActiveMediaEl();
     setIsInterruptOpen(false);
+    setIsFullscreenTutorOpen(false);
     setResumePromptSec(null);
     setMobileView('transcript');
     if (el && audioSrc) {
@@ -698,6 +733,7 @@ export default function App() {
     setResumePromptSec(null);
     if (el.paused) {
       setIsInterruptOpen(false);
+      setIsFullscreenTutorOpen(false);
       void el.play().catch(() => showToast(`Tap again to play ${isActiveVideo ? 'video' : 'audio'}.`));
     } else {
       el.pause();
@@ -757,6 +793,9 @@ export default function App() {
         text: targetSentence?.text || '',
       });
       setIsInterruptOpen(true);
+      if (document.fullscreenElement) {
+        setIsFullscreenTutorOpen(true);
+      }
       setMobileView('tutor');
       if (interactionMode === 'live') {
         setLiveAutoStartNonce((n) => n + 1);
@@ -827,18 +866,10 @@ export default function App() {
         if (isActiveVideo) flashVideoOsd('10s »');
       } else if (e.key.toLowerCase() === 'i') {
         e.preventDefault();
-        if (document.fullscreenElement) {
-          void document.exitFullscreen().catch(() => {});
-        }
         handlePauseAndAsk();
-      } else if (e.key.toLowerCase() === 'f' && isActiveVideo && videoRef.current) {
+      } else if (e.key.toLowerCase() === 'f' && isActiveVideo) {
         e.preventDefault();
-        if (document.fullscreenElement) {
-          void document.exitFullscreen().catch(() => {});
-        } else {
-          const stage = videoRef.current.closest('.video-stage') as HTMLElement | null;
-          void (stage || videoRef.current).requestFullscreen?.().catch(() => {});
-        }
+        toggleVideoFullscreen();
       } else if (document.fullscreenElement && e.key in FULLSCREEN_SPEED_MAP) {
         e.preventDefault();
         handleSetPlaybackRate(FULLSCREEN_SPEED_MAP[e.key]);
@@ -850,6 +881,7 @@ export default function App() {
     togglePlay,
     skipBy,
     handlePauseAndAsk,
+    toggleVideoFullscreen,
     handleSetPlaybackRate,
     flashVideoOsd,
     isLibraryOpen,
@@ -1232,6 +1264,9 @@ export default function App() {
     setSpoilerMode(thread.spoilerMode);
     setTutorStyle(thread.tutorStyle);
     setIsInterruptOpen(true);
+    if (document.fullscreenElement) {
+      setIsFullscreenTutorOpen(true);
+    }
     setMobileView('tutor');
   };
 
@@ -1350,7 +1385,11 @@ export default function App() {
     activeLecture?.sentences[currentSentenceIndex]?.text || '';
 
   return (
-    <div className="app-shell">
+    <div
+      ref={appShellRef}
+      className="app-shell"
+      data-fullscreen={isFullscreen && isActiveVideo ? 'true' : 'false'}
+    >
       {!isActiveVideo && (
         <audio
           ref={audioRef}
@@ -1443,7 +1482,11 @@ export default function App() {
       </nav>
 
       {/* Main Split Workspace */}
-      <main className="workspace-grid" data-mobile-view={mobileView}>
+      <main
+        className="workspace-grid"
+        data-mobile-view={mobileView}
+        data-fs-tutor={isFullscreenTutorOpen ? 'open' : 'closed'}
+      >
         {/* Left: Lecture Player (Video or Audio) & Synced Transcript */}
         <section className="lecture-column">
           {isWaitingForSavedLecture ? (
@@ -1546,8 +1589,12 @@ export default function App() {
                   activeThreadId={activeThreadId}
                   isLiveActive={isLiveActive}
                   transcriptCollapsed={transcriptCollapsed}
+                  isFullscreen={isFullscreen}
+                  isFullscreenTutorOpen={isFullscreenTutorOpen}
                   osdFeedback={videoOsd}
                   onToggleTranscriptCollapsed={() => setTranscriptCollapsed((v) => !v)}
+                  onToggleFullscreen={toggleVideoFullscreen}
+                  onToggleFullscreenTutor={() => setIsFullscreenTutorOpen((v) => !v)}
                   onTogglePlay={togglePlay}
                   onSeek={seekTo}
                   onSkip={skipBy}
@@ -1607,6 +1654,8 @@ export default function App() {
           <TutorPanel
             lecture={activeLecture}
             isVideo={isActiveVideo}
+            isFullscreen={isFullscreen}
+            onCloseFullscreenTutor={() => setIsFullscreenTutorOpen(false)}
             includeVideoFrame={includeVideoFrame}
             capturedFrame={capturedFrame}
             currentTimeSec={currentTimeSec}
