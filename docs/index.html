@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Lectura — Listen to Any Lecture, Pause &amp; Ask Out Loud</title>
+    <title>Lectura — Watch or Listen to Any Lecture, Pause &amp; Ask Out Loud</title>
     <meta
       name="description"
-      content="Listen to recorded lectures with a synced transcript, pause at any sentence to talk through confusing points with an AI tutor, and resume right where you left off."
+      content="Watch MP4 video lectures or listen to audio and podcasts with a synced transcript, pause at any sentence to ask an AI tutor that sees your paused screen frame, and resume right where you left off."
     />
     <meta name="theme-color" content="#FAF8F4" />
     <link rel="canonical" href="https://jshearin01.github.io/lectura/" />
@@ -16,10 +16,10 @@
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Lectura" />
     <meta property="og:url" content="https://jshearin01.github.io/lectura/" />
-    <meta property="og:title" content="Lectura — Pause Any Lecture, Ask Out Loud, Then Resume" />
+    <meta property="og:title" content="Lectura — Pause Any Video or Audio Lecture, Ask Out Loud, Then Resume" />
     <meta
       property="og:description"
-      content="Turn recorded lectures into a two-way conversation. Follow a synced transcript, interrupt at any sentence for live voice or text Q&amp;A without spoilers, and pick up right where you paused."
+      content="Turn recorded video and audio lectures into a two-way conversation. Follow a synced transcript, interrupt in fullscreen with paused-frame AI vision and live voice without spoilers, and pick up right where you paused."
     />
     <meta property="og:image" content="https://jshearin01.github.io/lectura/og-image.png" />
     <meta property="og:image:secure_url" content="https://jshearin01.github.io/lectura/og-image.png" />
@@ -28,20 +28,20 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="Lectura showing a recorded lecture paused at Sentence #06 with a live voice tutor answering a question without spoiling upcoming sentences."
+      content="Lectura showing a recorded lecture paused with a synced transcript and an AI tutor answering a question without spoiling upcoming sentences."
     />
 
     <!-- Twitter / X Card -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Lectura — Pause Any Lecture, Ask Out Loud, Then Resume" />
+    <meta name="twitter:title" content="Lectura — Pause Any Video or Audio Lecture, Ask Out Loud, Then Resume" />
     <meta
       name="twitter:description"
-      content="Follow a synced transcript, interrupt at any sentence to talk through confusing ideas without spoilers, and resume playback right where you paused."
+      content="Watch MP4 video lectures or listen to audio with a synced transcript, interrupt anytime with paused-frame vision and live voice without spoilers, and resume right where you paused."
     />
     <meta name="twitter:image" content="https://jshearin01.github.io/lectura/og-image.png" />
     <meta
       name="twitter:image:alt"
-      content="Lectura showing a recorded lecture paused at Sentence #06 with a live voice tutor answering a question without spoiling upcoming sentences."
+      content="Lectura showing a recorded lecture paused with a synced transcript and an AI tutor answering a question without spoiling upcoming sentences."
     />
 
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -242,12 +242,46 @@
         color: var(--accent);
         font-weight: 600;
       }
+      .preview-pills {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
       .preview-pill {
         padding: 2px 8px;
         border-radius: 999px;
         background: var(--surface);
         border: 1px solid var(--border);
         color: var(--ink-2);
+      }
+      .preview-pill.vision {
+        background: var(--teal-soft);
+        border-color: #c7dfe6;
+        color: var(--teal);
+      }
+      .preview-slide-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 9px 12px;
+        border-radius: 10px;
+        background: #161f2c;
+        color: #f4f1ea;
+        font-size: 0.78rem;
+      }
+      .preview-slide-bar code {
+        font-family: var(--mono);
+        color: #ffb396;
+        font-size: 0.74rem;
+      }
+      .preview-slide-tag {
+        font-family: var(--mono);
+        font-size: 0.66rem;
+        color: #9ae0f0;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        flex-shrink: 0;
       }
       .preview-body { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 10px; }
       .line {
@@ -635,51 +669,60 @@
     <main>
       <section class="container hero">
         <div>
-          <h1>Listen to any lecture. Pause mid-sentence and <em>talk it through.</em></h1>
+          <h1>Watch or listen to any lecture. Pause mid-sentence and <em>talk it through.</em></h1>
           <p>
-            Listening to a recorded class or deep-dive talk shouldn’t feel one-way. Lectura follows along sentence by sentence—so whenever something loses you or sparks a question, you can pause, ask out loud, go back and forth until it clicks, and press play right where you left off.
+            Studying a recorded class, MP4 video lecture, or deep-dive podcast shouldn’t feel one-way. Lectura follows along sentence by sentence—and automatically captures the paused video frame—so whenever a slide, equation, or phrase loses you, you can pause, ask out loud, and press play right where you left off.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#how-it-works">See How It Works</a>
             <a class="btn btn-secondary" href="#deploy">Clone &amp; Host Free</a>
           </div>
           <div class="hero-meta">
-            <span>Works on iPhone, Android &amp; Desktop</span>
+            <span>MP4 Video &amp; Audio + Podcasts</span>
             <span>·</span>
-            <span>Live Voice &amp; Text Chat</span>
+            <span>Paused-Frame AI Vision</span>
+            <span>·</span>
+            <span>Live Voice &amp; Text</span>
             <span>·</span>
             <span>Free &amp; Open Source</span>
           </div>
         </div>
 
-        <div class="preview-card" aria-label="Example of pausing a lecture to ask a question">
+        <div class="preview-card" aria-label="Example of pausing a video lecture to ask a question">
           <div class="preview-head">
-            <span>PAUSED AT SENTENCE #06 · 0:35</span>
-            <span class="preview-pill">No Spoilers</span>
+            <span>PAUSED AT S#04 · 0:42</span>
+            <span class="preview-pills">
+              <span class="preview-pill vision">Screen Shared</span>
+              <span class="preview-pill">No Spoilers</span>
+            </span>
           </div>
           <div class="preview-body">
+            <div class="preview-slide-bar">
+              <span>Slide 14 · <code>softmax(QKᵀ / √dₖ) V</code></span>
+              <span class="preview-slide-tag">Video Frame</span>
+            </div>
             <div class="line played">
-              <small>#05 · 0:29</small>
-              By the time you reached the final chapter, early details had blurred together or vanished completely.
+              <small>#03 · 0:23</small>
+              To measure how strongly two tokens relate, we take the dot product of Q and K transpose.
             </div>
             <div class="line active">
-              <small>#06 · 0:35 · YOU PAUSED HERE</small>
-              Researchers called this the information bottleneck, and it also forced training to run sequentially rather than in parallel.
+              <small>#04 · 0:42 · YOU PAUSED HERE</small>
+              Before applying softmax, we divide those raw similarity scores by the square root of the key dimension.
             </div>
             <div class="line locked">
-              <small>#07 · 0:41 · UP NEXT</small>
-              In 2017, the Transformer architecture broke through that bottleneck...
+              <small>#05 · 0:49 · UP NEXT</small>
+              Without that scaling factor, high-dimensional dot products grow large and saturate softmax...
             </div>
             <div class="dialogue-box">
-              <div class="user-ask">“Wait—why couldn’t they train it in parallel?”</div>
+              <div class="user-ask">“Looking at Step 2 on the slide, why divide by √dₖ instead of plain dₖ?”</div>
               <div class="tutor-reply">
-                <strong>AI Tutor · Speaking live</strong>
-                Because word 50 depends on the summary left behind by word 49, so the computer has to wait in line word by word. Ready to keep listening? The speaker is about to explain how that changed.
+                <strong>AI Tutor · Speaking live · Sees slide</strong>
+                The dot product’s variance scales with dₖ, so its standard deviation grows with √dₖ. Dividing by √dₖ keeps the scores near unit variance so softmax stays sharp, whereas dividing by plain dₖ would over-shrink them.
               </div>
             </div>
             <div class="resume-strip">
-              <span>Saved as a Q&amp;A marker at 0:35</span>
-              <span><strong>▶ Resume Lecture</strong></span>
+              <span>Saved as a Q&amp;A marker at 0:42</span>
+              <span><strong>▶ Resume Video</strong></span>
             </div>
           </div>
         </div>
@@ -688,33 +731,33 @@
       <section id="how-it-works" class="section-border">
         <div class="container">
           <span class="section-kicker">How a session flows</span>
-          <h2 class="section-title">From passive listening to active understanding</h2>
+          <h2 class="section-title">From passive watching &amp; listening to active understanding</h2>
           <p class="section-sub">
-            You never have to copy-paste transcripts into a chat box or explain where you are in the recording. Lectura keeps your place automatically.
+            You never have to take screenshots, copy-paste transcripts into a chat box, or explain where you are in the recording. Lectura keeps your place—and your screen—in sync automatically.
           </p>
 
           <div class="steps-grid">
             <article class="step-card">
               <span class="step-num">01</span>
-              <h3>Load a lecture or podcast</h3>
+              <h3>Load a video, audio file, or podcast</h3>
               <p>
-                Pick an MP3 or subscribe to any podcast RSS feed. Bring your own transcript (or import a podcast’s built-in transcript instantly), or let Lectura transcribe it automatically with timestamps.
+                Drag and drop an <strong>MP4, WebM, MOV, or MP3</strong>, or subscribe to any podcast RSS feed. Bring your own captions (<code>.srt</code>, <code>.vtt</code>, <code>.txt</code>) or let Lectura extract audio in-browser and auto-transcribe with timestamps.
               </p>
             </article>
 
             <article class="step-card">
               <span class="step-num">02</span>
-              <h3>Listen &amp; follow along</h3>
+              <h3>Watch or listen &amp; follow along</h3>
               <p>
-                Each sentence highlights in real time as the speaker talks. Tap any sentence to jump straight back and rehear a tricky line, or adjust playback speed on the fly.
+                Each sentence highlights in real time. Collapse the transcript for Cinema Watch Mode, scrub smoothly in fullscreen with <code>←</code>/<code>→</code> (±10s) and <code>1</code>–<code>5</code> speed keys, or click any line to jump straight back.
               </p>
             </article>
 
             <article class="step-card">
               <span class="step-num">03</span>
-              <h3>Pause &amp; interrupt anytime</h3>
+              <h3>Pause &amp; interrupt—even in fullscreen</h3>
               <p>
-                Hit <strong>Pause &amp; Ask</strong> the moment a question pops into your head. Talk out loud or type—your tutor already knows everything spoken up to that exact second.
+                Hit <strong>Ask AI</strong> (or press <code>I</code>) the moment a slide, equation, or phrase loses you. In fullscreen, the AI Tutor slides open beside the paused video—already seeing the screen frame and everything spoken so far.
               </p>
             </article>
 
@@ -722,7 +765,7 @@
               <span class="step-num">04</span>
               <h3>Go back &amp; forth, then resume</h3>
               <p>
-                Ask follow-ups, request an analogy, or get quizzed until the idea truly sticks. Tap <strong>Resume</strong> to pick up playback right where you paused, with your Q&amp;A pinned on the timeline.
+                Ask follow-ups out loud or by text until the idea truly sticks. Tap <strong>Resume</strong> to close the drawer and pick up playback right where you paused, with your Q&amp;A pinned on the timeline.
               </p>
             </article>
           </div>
@@ -732,9 +775,9 @@
       <section id="screenshots" class="section-border">
         <div class="container">
           <span class="section-kicker">See it in action</span>
-          <h2 class="section-title">Calm on desktop, thumb-friendly on your phone</h2>
+          <h2 class="section-title">Built for video slides, synced audio, and mobile study</h2>
           <p class="section-sub">
-            Your transcript stays anchored to the speaker’s exact sentence while your tutor sits beside it—ready whenever you pause.
+            Watch a recorded lecture with automatic paused-frame vision, follow an audio transcript line by line, or study one-handed on your phone.
           </p>
 
           <div class="shots-stack">
@@ -742,17 +785,35 @@
               <div class="desktop-frame">
                 <div class="frame-chrome" aria-hidden="true">
                   <span class="frame-dots"><span></span><span></span><span></span></span>
-                  <span class="frame-label">Desktop · Synced Transcript &amp; Live Tutor</span>
+                  <span class="frame-label">Desktop · Video Lecture &amp; Paused-Frame Vision</span>
                   <span style="width: 39px;"></span>
                 </div>
                 <img
-                  src="./screenshots/desktop-study.png"
-                  alt="Lectura desktop view paused at Sentence #6 with upcoming lines dimmed in No Spoilers mode and the AI Tutor explaining the concept on the right"
+                  src="./screenshots/desktop-video.png"
+                  alt="Lectura video lecture view paused at Sentence #4 showing a slide equation, automatic Screen frame shared thumbnail in the AI Tutor, and a No-Spoilers explanation"
                   loading="lazy"
                 />
               </div>
               <figcaption class="shot-caption">
-                <strong>Desktop study view:</strong> Active sentence highlighted on the left with upcoming lines softly dimmed in <em>No Spoilers</em> mode; pause and talk it through on the right, then hit <strong>Resume</strong>.
+                <strong>Video lecture mode:</strong> Pause on any slide, equation, or diagram—Lectura shares the exact paused frame with your tutor, supports distraction-free <em>Hide Transcript</em> watch mode, and keeps the AI Tutor side-by-side inside fullscreen.
+              </figcaption>
+            </figure>
+
+            <figure class="shot-figure">
+              <div class="desktop-frame">
+                <div class="frame-chrome" aria-hidden="true">
+                  <span class="frame-dots"><span></span><span></span><span></span></span>
+                  <span class="frame-label">Desktop · Synced Audio Transcript &amp; Live Tutor</span>
+                  <span style="width: 39px;"></span>
+                </div>
+                <img
+                  src="./screenshots/desktop-study.png"
+                  alt="Lectura desktop audio view paused at Sentence #6 with upcoming lines dimmed in No Spoilers mode and the AI Tutor explaining the concept on the right"
+                  loading="lazy"
+                />
+              </div>
+              <figcaption class="shot-caption">
+                <strong>Audio &amp; podcast study view:</strong> Active sentence highlighted on the left with upcoming lines softly dimmed in <em>No Spoilers</em> mode; pause and talk it through on the right, then hit <strong>Resume</strong>.
               </figcaption>
             </figure>
 
@@ -796,49 +857,49 @@
           <span class="section-kicker">Study experience</span>
           <h2 class="section-title">Designed around how people actually learn</h2>
           <p class="section-sub">
-            Thoughtful controls that stay out of your way while you listen and show up right when you pause.
+            Thoughtful controls that stay out of your way while you watch or listen and show up right when you pause.
           </p>
 
           <div class="benefits-grid">
             <article class="benefit-card">
+              <h3>Sees your paused video frame</h3>
+              <p>
+                Drop in any <strong>MP4, WebM, or MOV</strong> lecture. Whenever you pause or seek, Lectura captures the current frame so Live Voice and Chat can read slides, equations, code, and diagrams—with a one-click <strong>Screen: On/Off</strong> toggle.
+              </p>
+            </article>
+
+            <article class="benefit-card">
+              <h3>Stay-in-fullscreen Cinema Mode</h3>
+              <p>
+                Watch fullscreen with a scrubbable timeline, clickable Q&amp;A pins, <code>←</code>/<code>→</code> 10-second jumps, and <code>1</code>–<code>5</code> speed shortcuts. Press <code>I</code> or tap <strong>Ask AI</strong> and the tutor slides open beside the video without exiting fullscreen.
+              </p>
+            </article>
+
+            <article class="benefit-card">
               <h3>No Spoilers—unless you ask</h3>
               <p>
-                Keep <strong>No Spoilers</strong> on so answers rely only on what you’ve heard so far—the tutor even lets you know when the speaker covers your question later. Flip to <strong>Full Context</strong> anytime to connect ideas across the entire talk.
+                Keep <strong>No Spoilers</strong> on so answers rely only on what you’ve seen and heard so far—the tutor even lets you know when the speaker covers your question later. Flip to <strong>Full Context</strong> anytime to connect ideas across the entire talk.
               </p>
             </article>
 
             <article class="benefit-card">
-              <h3>Hands-free voice &amp; optional web search</h3>
+              <h3>Uninterrupted Live Voice &amp; Web Search</h3>
               <p>
-                Have a natural back-and-forth voice conversation while walking or commuting, or switch to quiet typed chat. Flip on optional <strong>Web Search</strong> anytime you want your tutor to verify papers, people, or background facts beyond the recording.
+                Have long, natural hands-free voice conversations backed by automatic session resumption and conversation continuity, or switch to quiet typed chat. Toggle <strong>Web Search</strong> anytime to verify external papers or facts.
               </p>
             </article>
 
             <article class="benefit-card">
-              <h3>Choose your tutor’s style</h3>
+              <h3>Tutor styles &amp; timeline bookmarks</h3>
               <p>
-                Switch between <strong>Concise</strong> for a quick 2-sentence answer so you can get right back to listening, <strong>Socratic</strong> for guiding questions that build intuition, or <strong>Deep Dive</strong> for worked examples and analogies.
+                Switch between <strong>Concise</strong>, <strong>Socratic</strong>, and <strong>Deep Dive</strong> replies. Every Q&amp;A pins a bookmark onto the scrubber and sentence list so you can jump back and review before an exam or meeting.
               </p>
             </article>
 
             <article class="benefit-card">
-              <h3>Timeline Q&amp;A bookmarks</h3>
+              <h3>Auto-resume &amp; works like an app</h3>
               <p>
-                Every interruption drops a marker right onto the audio scrubber and sentence row. Before an exam or meeting, tap any marker to jump to that moment and review or continue the conversation.
-              </p>
-            </article>
-
-            <article class="benefit-card">
-              <h3>Pick up right where you stopped</h3>
-              <p>
-                Close your phone or refresh your browser and Lectura reopens straight to your last lecture and exact timestamp, ready to continue listening with one tap.
-              </p>
-            </article>
-
-            <article class="benefit-card">
-              <h3>Feels like an app on your phone</h3>
-              <p>
-                Add Lectura to your iPhone or Android home screen for full-screen listening, lock-screen play/pause controls, thumb-reach scrubbing, and easy transfer of lectures between your laptop and phone.
+                Close your phone or refresh your browser and Lectura reopens straight to your last lecture and exact timestamp. Install it to your iPhone, Android, or desktop home screen and move recordings between devices with <code>.lectura.zip</code>.
               </p>
             </article>
           </div>
@@ -848,23 +909,23 @@
       <section class="section-border">
         <div class="container">
           <span class="section-kicker">Where it shines</span>
-          <h2 class="section-title">Great for any audio you want to truly absorb</h2>
+          <h2 class="section-title">Great for any video or audio you want to truly absorb</h2>
           <div class="usecases">
             <div class="usecase-item">
-              <h3>University lectures &amp; exam prep</h3>
-              <p>Stop rewinding the same 30 seconds five times. Ask the tutor to re-explain a proof, formula, or definition in plain English right when the professor says it.</p>
+              <h3>Recorded STEM &amp; university video lectures</h3>
+              <p>Stop rewinding the same 30 seconds five times. Pause right on a dense proof, slide equation, or whiteboard diagram and ask the tutor to walk through what’s on screen in plain English.</p>
             </div>
             <div class="usecase-item">
-              <h3>Technical &amp; career deep-dives</h3>
-              <p>Listen to architecture talks or interview prep lectures on your commute, interrupt with hands-free voice to test your understanding, and keep every Q&amp;A saved for review.</p>
+              <h3>Code walkthroughs &amp; conference talks</h3>
+              <p>Watch MP4 tutorials or system-design talks in fullscreen cinema mode, press <code>I</code> to ask about an unfamiliar snippet or diagram side-by-side, and keep every Q&amp;A pinned to the timeline.</p>
             </div>
             <div class="usecase-item">
-              <h3>Dense podcasts &amp; talks</h3>
-              <p>Ask for background context on an unfamiliar person, paper, or historical reference without losing your place or opening ten browser tabs.</p>
+              <h3>Dense podcasts &amp; audio deep-dives</h3>
+              <p>Subscribe to any RSS feed, listen hands-free on your commute, and interrupt out loud for background context or live Google Search lookups without opening ten browser tabs.</p>
             </div>
             <div class="usecase-item">
-              <h3>Study groups &amp; self-paced courses</h3>
-              <p>Pair an existing course script with audio in seconds and share a single packaged lecture file between your laptop and phone so your notes and markers follow you everywhere.</p>
+              <h3>Self-paced courses &amp; study groups</h3>
+              <p>Pair an existing course script (<code>.srt</code>/<code>.vtt</code>/<code>.txt</code>) with video or audio in seconds, sync progress with Google Sign-In, or export a single <code>.lectura.zip</code> bundle between devices.</p>
             </div>
           </div>
         </div>
@@ -875,7 +936,7 @@
           <span class="section-kicker">Open source · Self-host</span>
           <h2 class="section-title">Clone and run your own copy</h2>
           <p class="section-sub">
-            Lectura ships with a built-in spoken demo lecture so you can try it immediately—run it locally in a minute or host your own copy for free on Google Cloud Run.
+            Lectura ships with a built-in spoken demo lecture so you can try it immediately—or drop in any MP4 video or MP3 right away. Run it locally in a minute or host your own copy for free on Google Cloud Run.
           </p>
 
           <div class="tabs" role="tablist">
@@ -898,7 +959,7 @@ GEMINI_API_KEY="your-gemini-api-key" npm start
 # Open http://localhost:8080</pre>
             </div>
             <div class="callout">
-              <strong>Ready out of the box:</strong> A spoken demo lecture is bundled in, so you can press Play, pause mid-sentence, and try live voice right away. Add <code>firebase-applet-config.json</code> whenever you want Google Sign-In and cross-device sync.
+              <strong>Ready out of the box:</strong> A spoken demo lecture is bundled in, and you can immediately drag and drop any MP4/WebM/MOV video or MP3 audio file to test paused-frame vision and live voice. Add <code>firebase-applet-config.json</code> whenever you want Google Sign-In and cross-device sync.
             </div>
           </div>
 
@@ -969,7 +1030,7 @@ gcloud alpha run deploy lectura \
 
     <footer>
       <div class="container footer-inner">
-        <span>Lectura · Open-source interactive audio lecture companion (MIT License)</span>
+        <span>Lectura · Open-source interactive video &amp; audio lecture companion (MIT License)</span>
         <a href="https://github.com/jshearin01/lectura">github.com/jshearin01/lectura</a>
       </div>
     </footer>
