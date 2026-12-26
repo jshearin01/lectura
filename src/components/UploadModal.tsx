@@ -103,12 +103,28 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isDraggingMedia, setIsDraggingMedia] = useState(false);
+  const [isDraggingBundle, setIsDraggingBundle] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const resumedOnceRef = useRef(false);
 
   const isLocked = isTranscribing || isPodcastBusy;
   const isSelectedVideo = isVideoBlob(audioFile);
+
+  // Prevent browser from navigating away if user drops a file slightly outside the dropzone
+  useEffect(() => {
+    if (!isOpen) return;
+    const preventNav = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', preventNav);
+    window.addEventListener('drop', preventNav);
+    return () => {
+      window.removeEventListener('dragover', preventNav);
+      window.removeEventListener('drop', preventNav);
+    };
+  }, [isOpen]);
 
   const handlePodcastBusyChange = useCallback((busy: boolean, label?: string) => {
     setIsPodcastBusy(busy);
@@ -638,14 +654,46 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             />
           ) : modalMode === 'import' ? (
             <div>
-              <span className="field-label">Select a .lectura.zip file exported from another device</span>
-              <label className={`dropzone ${unpackedBundle ? 'has-file' : ''}`} style={{ display: 'block' }}>
+              <span className="field-label">Select or drop a .lectura.zip file exported from another device</span>
+              <label
+                className={`dropzone ${unpackedBundle ? 'has-file' : ''} ${isDraggingBundle ? 'drag-over' : ''}`}
+                style={{ display: 'block' }}
+                onDragEnter={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDraggingBundle(true);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'copy';
+                  if (!isDraggingBundle) setIsDraggingBundle(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setIsDraggingBundle(false);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDraggingBundle(false);
+                  const dropped = e.dataTransfer.files?.[0] || null;
+                  if (dropped) void handleBundlePick(dropped);
+                }}
+              >
                 <input
                   id="input-import-bundle"
                   type="file"
                   accept=".zip,application/zip,application/x-zip-compressed"
                   style={{ display: 'none' }}
-                  onChange={(e) => void handleBundlePick(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    e.currentTarget.value = '';
+                    void handleBundlePick(f);
+                  }}
                 />
                 {isUnpacking ? (
                   <div>
@@ -678,7 +726,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 ) : (
                   <div>
                     <Package size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
-                    <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Tap to pick a .lectura.zip bundle</div>
+                    <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>
+                      {isDraggingBundle ? 'Drop your .lectura.zip bundle here' : 'Click or drag & drop a .lectura.zip bundle'}
+                    </div>
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 2 }}>
                       Restores video/audio, synced transcript, and timeline Q&amp;A threads in one tap
                     </div>
@@ -688,15 +738,60 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             </div>
           ) : (
             <>
-              {/* Step 1: Pick Video or Audio */}
+              {/* Step 1: Pick or Drop Video / Audio */}
               <div>
                 <span className="field-label">1. Video or Audio Recording (MP4, WebM, MOV, MP3, M4A, WAV)</span>
                 <label
-                  className={`dropzone ${audioFile ? 'has-file' : ''}`}
+                  className={`dropzone ${audioFile ? 'has-file' : ''} ${isDraggingMedia ? 'drag-over' : ''}`}
                   style={{
                     display: 'block',
                     opacity: isTranscribing ? 0.72 : 1,
                     pointerEvents: isTranscribing ? 'none' : 'auto',
+                  }}
+                  onDragEnter={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!isTranscribing) setIsDraggingMedia(true);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!isTranscribing) {
+                      e.dataTransfer.dropEffect = 'copy';
+                      if (!isDraggingMedia) setIsDraggingMedia(true);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setIsDraggingMedia(false);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsDraggingMedia(false);
+                    if (isTranscribing) return;
+                    const droppedFiles = Array.from(e.dataTransfer.files || []);
+                    if (droppedFiles.length === 0) return;
+
+                    let pickedMedia: File | null = null;
+                    let pickedTranscript: File | null = null;
+                    for (const f of droppedFiles) {
+                      if (/\.(srt|vtt|txt|json|md)$/i.test(f.name)) {
+                        pickedTranscript = f;
+                      } else if (!pickedMedia) {
+                        pickedMedia = f;
+                      }
+                    }
+                    if (pickedMedia) {
+                      void handleAudioPick(pickedMedia);
+                    }
+                    if (pickedTranscript) {
+                      setTranscriptTab('manual');
+                      void handleTranscriptFilePick(pickedTranscript);
+                    }
                   }}
                 >
                   <input
@@ -705,7 +800,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     accept={UPLOAD_MEDIA_ACCEPT}
                     disabled={isTranscribing}
                     style={{ display: 'none' }}
-                    onChange={(e) => void handleAudioPick(e.target.files?.[0] || null)}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      e.currentTarget.value = '';
+                      void handleAudioPick(f);
+                    }}
                   />
                   {isSelectedVideo ? (
                     <Film size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
@@ -724,7 +823,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   ) : (
                     <div>
                       <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>
-                        Tap to select an MP4 video or MP3 audio lecture
+                        {isDraggingMedia
+                          ? 'Drop your MP4 video or audio file here'
+                          : 'Click or drag & drop an MP4 video or MP3 audio lecture'}
                       </div>
                       <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 2 }}>
                         Long videos extract only their audio track locally for fast parallel transcription

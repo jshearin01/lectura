@@ -3,10 +3,10 @@ import type { LectureRecord } from '../types';
 export const VIDEO_EXTENSIONS_RE = /\.(mp4|m4v|webm|mov|ogv)$/i;
 
 export const UPLOAD_MEDIA_ACCEPT =
-  'audio/*,video/mp4,video/webm,video/quicktime,.mp3,.wav,.m4a,.ogg,.mp4,.m4v,.webm,.mov,.zip';
+  'video/*,audio/*,.mp4,.m4v,.mov,.webm,.ogv,.mp3,.m4a,.wav,.ogg,.aac';
 
 export const ATTACH_MEDIA_ACCEPT =
-  'audio/*,video/mp4,video/webm,video/quicktime,.mp3,.wav,.m4a,.ogg,.mp4,.m4v,.webm,.mov';
+  'video/*,audio/*,.mp4,.m4v,.mov,.webm,.ogv,.mp3,.m4a,.wav,.ogg,.aac';
 
 export interface CapturedVideoFrame {
   dataUrl: string;

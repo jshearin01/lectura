@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lectura-shell-v5';
+const CACHE_NAME = 'lectura-shell-v6';
 const STATIC_ASSETS = [
   '/',
   '/manifest.webmanifest',

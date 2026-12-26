@@ -906,9 +906,19 @@ if (fs.existsSync(publicDir)) {
   app.use(express.static(publicDir, { maxAge: '1h' }));
 }
 if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir, { maxAge: '1h' }));
+  app.use(
+    express.static(distDir, {
+      maxAge: '1h',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        }
+      },
+    })
+  );
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) return next();
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(path.join(distDir, 'index.html'));
   });
 }

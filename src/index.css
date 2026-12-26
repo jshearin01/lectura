@@ -2516,4 +2516,12 @@ a:focus-visible {
   }
 }
 
+.dropzone.drag-over {
+  border-color: var(--accent);
+  border-style: solid;
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+
 
