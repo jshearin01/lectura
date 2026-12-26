@@ -179,7 +179,20 @@ function extractGroundingSources(groundingMetadata) {
   return sources;
 }
 
-// Turn-based context-aware Q&A chat
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_FRAME_BASE64_CHARS = 2_400_000; // ~1.8 MB decoded JPEG/WebP
+
+function sanitizeFrameImage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const data = typeof raw.data === 'string' ? raw.data.trim() : '';
+  const mimeType = typeof raw.mimeType === 'string' ? raw.mimeType.trim().toLowerCase() : 'image/jpeg';
+  if (!data || data.length > MAX_FRAME_BASE64_CHARS || !ALLOWED_IMAGE_MIMES.has(mimeType)) {
+    return null;
+  }
+  return { data, mimeType };
+}
+
+// Turn-based context-aware Q&A chat (with optional paused video frame vision)
 app.post('/api/chat', rateLimit(40), async (req, res) => {
   try {
     const client = getRequestAi(req);
@@ -195,6 +208,8 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
       spoilerMode,
       tutorStyle,
       webSearchEnabled,
+      isVideo,
+      frameImage,
       priorThreadsSummary,
       messages,
       userMessage,
@@ -206,6 +221,7 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
     }
 
     const useWebSearch = Boolean(webSearchEnabled);
+    const cleanFrame = sanitizeFrameImage(frameImage);
 
     const systemInstruction = buildTutorSystemPrompt({
       lectureTitle,
@@ -218,6 +234,8 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
       webSearchEnabled: useWebSearch,
       priorThreadsSummary,
       isVoice: false,
+      isVideo: Boolean(isVideo),
+      hasVisualFrame: Boolean(cleanFrame),
     });
 
     const history = Array.isArray(messages) ? messages.slice(-20) : [];
@@ -227,9 +245,21 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
         role: m.role === 'assistant' ? 'model' : 'user',
         parts: [{ text: m.text.trim() }],
       }));
+
+    const userParts = [];
+    if (cleanFrame) {
+      userParts.push({
+        inlineData: {
+          mimeType: cleanFrame.mimeType,
+          data: cleanFrame.data,
+        },
+      });
+    }
+    userParts.push({ text: cleanQuestion });
+
     contents.push({
       role: 'user',
-      parts: [{ text: cleanQuestion }],
+      parts: userParts,
     });
 
     const { response, model } = await generateWithFallback(client, CHAT_MODELS, {
@@ -440,15 +470,17 @@ app.post('/api/transcribe', rateLimit(10), uploadAudio.single('audio'), async (r
   }
 });
 
-// Fast single-chunk transcription for parallel + resumable long MP3 processing
+// Fast single-chunk transcription for parallel + resumable long audio/video processing
 app.post('/api/transcribe-chunk', rateLimit(120), uploadAudio.single('audio'), async (req, res) => {
+  let uploadedFileRef = null;
+  let client = null;
   try {
-    const client = getRequestAi(req);
+    client = getRequestAi(req);
     if (!client) {
-      return res.status(401).json({ error: 'Add your Gemini API key to auto-transcribe MP3 files.', needsApiKey: true });
+      return res.status(401).json({ error: 'Add your Gemini API key to auto-transcribe recordings.', needsApiKey: true });
     }
     if (!req.file || !req.file.buffer?.length) {
-      return res.status(400).json({ error: 'Missing audio chunk.' });
+      return res.status(400).json({ error: 'Missing audio segment.' });
     }
 
     const mimeType =
@@ -494,33 +526,62 @@ Rules:
       schemaProps.description = { type: Type.STRING };
     }
 
-    const { response } = await generateWithFallback(client, fastChunkModels, {
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: req.file.buffer.toString('base64'),
-              },
-            },
-            { text: chunkPrompt },
-          ],
+    let mediaPart;
+    if (req.file.size > 12 * 1024 * 1024) {
+      const blob = new Blob([req.file.buffer], { type: mimeType });
+      uploadedFileRef = await client.files.upload({
+        file: blob,
+        config: { mimeType, displayName: req.file.originalname || 'segment' },
+      });
+      mediaPart = {
+        fileData: {
+          fileUri: uploadedFileRef.uri,
+          mimeType: uploadedFileRef.mimeType || mimeType,
         },
-      ],
-      config: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: schemaProps,
-          required: ['sentences'],
+      };
+    } else {
+      mediaPart = {
+        inlineData: {
+          mimeType,
+          data: req.file.buffer.toString('base64'),
         },
-      },
-    });
+      };
+    }
 
-    const parsed = JSON.parse(response.text || '{}');
+    let parsed = null;
+    let lastParseErr = null;
+    for (const model of fastChunkModels) {
+      try {
+        const response = await client.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [mediaPart, { text: chunkPrompt }],
+            },
+          ],
+          config: {
+            temperature: 0.1,
+            maxOutputTokens: 8192,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: schemaProps,
+              required: ['sentences'],
+            },
+          },
+        });
+        parsed = JSON.parse(response.text || '{}');
+        break;
+      } catch (err) {
+        lastParseErr = err;
+        console.warn(`[POST /api/transcribe-chunk] model ${model} failed:`, err?.message || err);
+      }
+    }
+    if (!parsed) {
+      throw lastParseErr || new Error('All transcription models failed for this segment.');
+    }
+
     const localSentences = normalizeSentences(parsed.sentences, chunkDurationSec);
     const offsetSentences = localSentences.map((s) => ({
       index: s.index,
@@ -538,6 +599,10 @@ Rules:
   } catch (err) {
     console.error('[POST /api/transcribe-chunk] error:', err?.message || err);
     res.status(500).json({ error: 'Chunk transcription failed. Retrying automatically...' });
+  } finally {
+    if (uploadedFileRef?.name && client) {
+      client.files.delete({ name: uploadedFileRef.name }).catch(() => {});
+    }
   }
 });
 
@@ -908,11 +973,14 @@ wss.on('connection', (clientWs) => {
     const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(sessionApiKey)}`;
 
     const webSearchEnabled = Boolean(startContext?.webSearchEnabled);
+    const initialFrame = sanitizeFrameImage(startContext?.frameImage);
 
     const systemPrompt = buildTutorSystemPrompt({
       ...startContext,
       webSearchEnabled,
       isVoice: true,
+      isVideo: Boolean(startContext?.isVideo),
+      hasVisualFrame: Boolean(initialFrame),
     });
 
     const voiceName = startContext?.voiceName || 'Aoede';
@@ -954,7 +1022,24 @@ wss.on('connection', (clientWs) => {
 
       if (msg.setupComplete) {
         setupDone = true;
-        safeSendClient({ type: 'ready', model: modelName, webSearchEnabled });
+        if (initialFrame && upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
+          upstreamWs.send(
+            JSON.stringify({
+              realtimeInput: {
+                video: {
+                  data: initialFrame.data,
+                  mimeType: initialFrame.mimeType,
+                },
+              },
+            })
+          );
+        }
+        safeSendClient({
+          type: 'ready',
+          model: modelName,
+          webSearchEnabled,
+          hasVisualFrame: Boolean(initialFrame),
+        });
         return;
       }
 
@@ -1068,6 +1153,23 @@ wss.on('connection', (clientWs) => {
           },
         })
       );
+      return;
+    }
+
+    if (msg.type === 'videoFrame') {
+      const cleanFrame = sanitizeFrameImage({ data: msg.data, mimeType: msg.mimeType });
+      if (cleanFrame) {
+        upstreamWs.send(
+          JSON.stringify({
+            realtimeInput: {
+              video: {
+                data: cleanFrame.data,
+                mimeType: cleanFrame.mimeType,
+              },
+            },
+          })
+        );
+      }
       return;
     }
 

@@ -9,6 +9,11 @@ export interface LiveSessionContext {
   spoilerMode: SpoilerMode;
   tutorStyle: TutorStyle;
   webSearchEnabled?: boolean;
+  isVideo?: boolean;
+  frameImage?: {
+    data: string;
+    mimeType: string;
+  } | null;
   priorThreadsSummary: string;
   voiceName?: string;
   apiKey?: string;
@@ -117,6 +122,12 @@ export class GeminiLiveVoiceEngine {
   public sendText(text: string) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN && text.trim()) {
       this.ws.send(JSON.stringify({ type: 'text', text: text.trim() }));
+    }
+  }
+
+  public sendVideoFrame(data: string, mimeType = 'image/jpeg') {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && data) {
+      this.ws.send(JSON.stringify({ type: 'videoFrame', data, mimeType }));
     }
   }
 

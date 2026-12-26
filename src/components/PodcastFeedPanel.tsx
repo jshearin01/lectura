@@ -253,14 +253,14 @@ export const PodcastFeedPanel: React.FC<PodcastFeedPanelProps> = ({
           throw new Error('Add your Gemini API key to auto-transcribe this episode.');
         }
         setPipelineStage('transcribing');
-        const job = await createOrResumePendingJob(audioFile, effectiveDur, {
+        const { job, transcribeBlob } = await createOrResumePendingJob(audioFile, effectiveDur, {
           title: episode.title,
           speaker: feed.title,
           description: episode.description,
         });
         const { sentences: aiSentences } = await runResumableTranscription({
           job,
-          file: audioFile,
+          file: transcribeBlob,
           clientApiKey,
           signal: controller.signal,
           onNeedsApiKey: onOpenApiKey,

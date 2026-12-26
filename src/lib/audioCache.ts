@@ -2,6 +2,10 @@ const DB_NAME = 'LecturaAudioCache';
 const STORE_NAME = 'audioBlobs';
 const DB_VERSION = 1;
 
+// In-memory session fallback so very large MP4 videos still play immediately
+// even if browser IndexedDB quota is exceeded.
+const memoryBlobs = new Map<string, Blob>();
+
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
@@ -16,11 +20,16 @@ function openDb(): Promise<IDBDatabase> {
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open local audio cache'));
+    req.onerror = () => reject(req.error || new Error('Failed to open local media cache'));
   });
 }
 
-export async function saveAudioBlob(lectureId: string, blob: Blob): Promise<void> {
+/**
+ * Store a local audio or video Blob in memory and attempt persistent IndexedDB caching.
+ * Returns true if persisted to IndexedDB, or false if kept in memory for this session only.
+ */
+export async function saveAudioBlob(lectureId: string, blob: Blob): Promise<boolean> {
+  memoryBlobs.set(lectureId, blob);
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
@@ -30,12 +39,16 @@ export async function saveAudioBlob(lectureId: string, blob: Blob): Promise<void
       tx.onerror = () => reject(tx.error);
     });
     db.close();
+    return true;
   } catch (err) {
-    console.warn('Could not persist MP3 in IndexedDB:', err);
+    console.warn('Could not persist media file in IndexedDB (kept in session memory):', err);
+    return false;
   }
 }
 
 export async function getAudioBlob(lectureId: string): Promise<Blob | null> {
+  const mem = memoryBlobs.get(lectureId);
+  if (mem) return mem;
   try {
     const db = await openDb();
     const blob = await new Promise<Blob | null>((resolve, reject) => {
@@ -52,6 +65,7 @@ export async function getAudioBlob(lectureId: string): Promise<Blob | null> {
 }
 
 export async function deleteAudioBlob(lectureId: string): Promise<void> {
+  memoryBlobs.delete(lectureId);
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
@@ -67,6 +81,10 @@ export async function deleteAudioBlob(lectureId: string): Promise<void> {
 }
 
 export async function listCachedAudioIds(): Promise<Set<string>> {
+  const result = new Set<string>();
+  for (const key of memoryBlobs.keys()) {
+    if (!key.startsWith('__pending_')) result.add(key);
+  }
   try {
     const db = await openDb();
     const keys = await new Promise<string[]>((resolve, reject) => {
@@ -76,8 +94,11 @@ export async function listCachedAudioIds(): Promise<Set<string>> {
       req.onerror = () => reject(req.error);
     });
     db.close();
-    return new Set(keys);
+    for (const k of keys) {
+      if (!k.startsWith('__pending_')) result.add(k);
+    }
   } catch {
-    return new Set();
+    // ignore
   }
+  return result;
 }

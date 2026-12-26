@@ -12,6 +12,8 @@ export interface PersistedPlaybackState {
   tutorStyle: TutorStyle;
   interactionMode: InteractionMode;
   webSearchEnabled: boolean;
+  includeVideoFrame: boolean;
+  transcriptCollapsed: boolean;
   positionsByLecture: Record<string, number>;
   updatedAt: number;
 }
@@ -25,6 +27,8 @@ const DEFAULT_STATE: PersistedPlaybackState = {
   tutorStyle: 'concise',
   interactionMode: 'live',
   webSearchEnabled: false,
+  includeVideoFrame: true,
+  transcriptCollapsed: false,
   positionsByLecture: {},
   updatedAt: 0,
 };
@@ -47,6 +51,8 @@ export function loadPersistedPlayback(): PersistedPlaybackState {
         parsed.tutorStyle === 'socratic' || parsed.tutorStyle === 'deep-dive' ? parsed.tutorStyle : 'concise',
       interactionMode: parsed.interactionMode === 'chat' ? 'chat' : 'live',
       webSearchEnabled: Boolean(parsed.webSearchEnabled),
+      includeVideoFrame: typeof parsed.includeVideoFrame === 'boolean' ? parsed.includeVideoFrame : true,
+      transcriptCollapsed: Boolean(parsed.transcriptCollapsed),
       positionsByLecture:
         parsed.positionsByLecture && typeof parsed.positionsByLecture === 'object'
           ? parsed.positionsByLecture

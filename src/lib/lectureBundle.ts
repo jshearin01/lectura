@@ -266,8 +266,19 @@ export async function buildLectureBundleFile(
   const baseSlug = slugifyFilename(lecture.title);
   const extMatch = /\.([a-z0-9]{2,5})$/i.exec(lecture.audioFileName || '');
   const audioExt = extMatch ? extMatch[1].toLowerCase() : 'mp3';
-  const audioEntryName = `audio.${audioExt}`;
-  const audioMimeType = audioBlob?.type || (audioExt === 'wav' ? 'audio/wav' : 'audio/mpeg');
+  const isVideoExt = /^(mp4|m4v|webm|mov|ogv)$/.test(audioExt);
+  const audioEntryName = `${isVideoExt ? 'video' : 'audio'}.${audioExt}`;
+  const defaultMime =
+    audioExt === 'mp4' || audioExt === 'm4v'
+      ? 'video/mp4'
+      : audioExt === 'webm'
+        ? 'video/webm'
+        : audioExt === 'mov'
+          ? 'video/quicktime'
+          : audioExt === 'wav'
+            ? 'audio/wav'
+            : 'audio/mpeg';
+  const audioMimeType = audioBlob?.type || defaultMime;
 
   const manifest: BundleManifest = {
     format: 'lectura-bundle',
@@ -349,13 +360,16 @@ export async function unpackLectureBundleFile(file: File): Promise<UnpackedBundl
     throw new Error('Unrecognized Lectura bundle format.');
   }
 
-  // Locate audio entry inside the archive
+  // Locate audio or video entry inside the archive
   let audioBytes: Uint8Array | null = null;
   let audioEntryName = '';
   for (const [key, val] of entries.entries()) {
     if (key.startsWith('__MACOSX/')) continue;
     const base = key.split('/').pop() || key;
-    if (/^audio\.[a-z0-9]{2,5}$/i.test(base) || /\.(mp3|m4a|wav|ogg|webm)$/i.test(base)) {
+    if (
+      /^(audio|video)\.[a-z0-9]{2,5}$/i.test(base) ||
+      /\.(mp3|m4a|wav|ogg|webm|mp4|m4v|mov|ogv)$/i.test(base)
+    ) {
       audioBytes = val;
       audioEntryName = base;
       break;

@@ -93,7 +93,7 @@ export const Header: React.FC<HeaderProps> = ({
           className="btn btn-secondary btn-sm header-icon-mobile"
           onClick={onOpenUpload}
           aria-label="Upload or import lecture"
-          title="Upload MP3 or import a .lectura.zip bundle"
+          title="Upload MP4 video, MP3 audio, podcast, or .lectura.zip bundle"
         >
           <Plus size={16} />
           <span className="hide-mobile">Upload / Import</span>

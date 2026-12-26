@@ -1,8 +1,11 @@
 import type { TranscriptSentence } from '../types';
 import { deleteAudioBlob, getAudioBlob, saveAudioBlob } from './audioCache';
+import { inferMediaMimeType, isVideoBlob } from './mediaUtils';
+import { extractVideoAudioForTranscription } from './mp4AudioExtractor';
 
 const JOB_STORAGE_KEY = 'lectura_pending_transcribe_job_v1';
 const PENDING_AUDIO_ID = '__pending_transcribe_audio__';
+const PENDING_SOURCE_MEDIA_ID = '__pending_transcribe_source_media__';
 
 export interface ChunkSpec {
   chunkIndex: number;
@@ -17,6 +20,9 @@ export interface PendingTranscribeJob {
   fileName: string;
   fileSize: number;
   mimeType: string;
+  sourceMimeType?: string;
+  chunkExtension?: string;
+  isVideoSource?: boolean;
   durationSec: number;
   title: string;
   speaker: string;
@@ -74,14 +80,41 @@ export async function clearPendingTranscribeJob(): Promise<void> {
     // ignore
   }
   await deleteAudioBlob(PENDING_AUDIO_ID);
+  await deleteAudioBlob(PENDING_SOURCE_MEDIA_ID);
+}
+
+/**
+ * Load both the transcription audio stream (compact AAC/WAV/MP3) and original media file (if cached)
+ * when resuming an interrupted transcription after a page reload.
+ */
+export async function loadPendingTranscribeMedia(): Promise<{
+  transcribeBlob: Blob;
+  originalFile: File | null;
+} | null> {
+  const job = loadPendingTranscribeJob();
+  if (!job) return null;
+  const txBlob = await getAudioBlob(PENDING_AUDIO_ID);
+  if (!txBlob) return null;
+
+  if (job.isVideoSource) {
+    const sourceBlob = await getAudioBlob(PENDING_SOURCE_MEDIA_ID);
+    const originalFile = sourceBlob
+      ? new File([sourceBlob], job.fileName, {
+          type: job.sourceMimeType || inferMediaMimeType(job.fileName),
+        })
+      : null;
+    return { transcribeBlob: txBlob, originalFile };
+  }
+
+  const originalFile = new File([txBlob], job.fileName, {
+    type: job.mimeType || inferMediaMimeType(job.fileName),
+  });
+  return { transcribeBlob: txBlob, originalFile };
 }
 
 export async function loadPendingTranscribeAudio(): Promise<File | null> {
-  const job = loadPendingTranscribeJob();
-  if (!job) return null;
-  const blob = await getAudioBlob(PENDING_AUDIO_ID);
-  if (!blob) return null;
-  return new File([blob], job.fileName, { type: job.mimeType || 'audio/mpeg' });
+  const media = await loadPendingTranscribeMedia();
+  return media?.originalFile || null;
 }
 
 /**
@@ -113,6 +146,19 @@ function skipId3v2Header(bytes: Uint8Array): number {
   return 0;
 }
 
+function extensionForMime(mimeType: string, fallbackFileName?: string): string {
+  const m = mimeType.toLowerCase();
+  if (m.includes('aac')) return 'aac';
+  if (m.includes('wav')) return 'wav';
+  if (m.includes('mpeg') || m.includes('mp3')) return 'mp3';
+  if (m.includes('webm')) return 'webm';
+  if (m.includes('ogg')) return 'ogg';
+  if (m.includes('mp4')) return 'mp4';
+  if (m.includes('quicktime')) return 'mov';
+  const match = /\.([a-z0-9]{2,5})$/i.exec(fallbackFileName || '');
+  return match ? match[1].toLowerCase() : 'mp3';
+}
+
 export async function buildChunkPlan(file: File, durationSec: number): Promise<ChunkSpec[]> {
   const isMp3 =
     file.name.toLowerCase().endsWith('.mp3') ||
@@ -121,7 +167,7 @@ export async function buildChunkPlan(file: File, durationSec: number): Promise<C
 
   const safeDuration = durationSec > 0 ? durationSec : Math.max(30, file.size / 16000);
 
-  // Small files or non-MP3 containers (< 2.5 min or < 2.2 MB) go in a single fast request
+  // Small files or non-MP3 containers (< 2.5 min or < 2.4 MB) go in a single fast request
   if (!isMp3 || (safeDuration <= 150 && file.size <= 2.4 * 1024 * 1024)) {
     return [
       {
@@ -134,7 +180,7 @@ export async function buildChunkPlan(file: File, durationSec: number): Promise<C
     ];
   }
 
-  // Target ~120s per chunk (capped at <= 3.5 MB per chunk for snappy parallel uploads)
+  // Target ~120s per chunk (capped at <= 3.2 MB per chunk for snappy parallel uploads)
   const targetByTime = Math.ceil(safeDuration / 120);
   const targetBySize = Math.ceil(file.size / (3.2 * 1024 * 1024));
   const chunkCount = Math.max(2, Math.min(60, Math.max(targetByTime, targetBySize)));
@@ -197,8 +243,9 @@ export function mergeCompletedChunkSentences(job: PendingTranscribeJob): Transcr
 export async function createOrResumePendingJob(
   file: File,
   durationSec: number,
-  initialMeta: { title: string; speaker: string; description: string }
-): Promise<PendingTranscribeJob> {
+  initialMeta: { title: string; speaker: string; description: string },
+  onStage?: (label: string) => void
+): Promise<{ job: PendingTranscribeJob; transcribeBlob: Blob }> {
   const existing = loadPendingTranscribeJob();
   if (
     existing &&
@@ -206,10 +253,122 @@ export async function createOrResumePendingJob(
     existing.fileSize === file.size &&
     existing.chunks.length > 0
   ) {
-    // Ensure audio blob is cached for any future reload
     const cached = await getAudioBlob(PENDING_AUDIO_ID);
-    if (!cached) await saveAudioBlob(PENDING_AUDIO_ID, file);
-    return existing;
+    if (cached) {
+      return { job: existing, transcribeBlob: cached };
+    }
+    if (!existing.isVideoSource) {
+      await saveAudioBlob(PENDING_AUDIO_ID, file);
+      return { job: existing, transcribeBlob: file };
+    }
+  }
+
+  const isVideo = isVideoBlob(file);
+  const sourceMimeType = inferMediaMimeType(file.name, file.type);
+
+  if (isVideo) {
+    // Extract compact audio track from MP4/MOV/WebM so even multi-hundred-MB videos
+    // transcribe in fast ~2-minute parallel chunks with minimal memory & upload bandwidth.
+    const extracted = await extractVideoAudioForTranscription(file, onStage);
+
+    if (extracted && extracted.chunks.length > 0) {
+      await saveAudioBlob(PENDING_AUDIO_ID, extracted.audioBlob);
+      // Best-effort cache of original video for reload recovery if within comfortable size
+      if (file.size <= 350 * 1024 * 1024) {
+        await saveAudioBlob(PENDING_SOURCE_MEDIA_ID, file);
+      }
+      const effectiveDuration = durationSec > 0 ? durationSec : extracted.durationSec;
+      const job: PendingTranscribeJob = {
+        jobId: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        fileName: file.name,
+        fileSize: file.size,
+        mimeType: extracted.mimeType,
+        sourceMimeType,
+        chunkExtension: extracted.extension,
+        isVideoSource: true,
+        durationSec: effectiveDuration,
+        title: initialMeta.title,
+        speaker: initialMeta.speaker,
+        description: initialMeta.description,
+        chunks: extracted.chunks,
+        completedChunks: {},
+        status: 'running',
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      savePendingTranscribeJob(job);
+      return { job, transcribeBlob: extracted.audioBlob };
+    }
+
+    // Fallback for small videos whose audio codec couldn't be demuxed/decoded client-side
+    if (file.size <= 25 * 1024 * 1024) {
+      await saveAudioBlob(PENDING_AUDIO_ID, file);
+      await saveAudioBlob(PENDING_SOURCE_MEDIA_ID, file);
+      const safeDuration = durationSec > 0 ? durationSec : 60;
+      const job: PendingTranscribeJob = {
+        jobId: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        fileName: file.name,
+        fileSize: file.size,
+        mimeType: sourceMimeType,
+        sourceMimeType,
+        chunkExtension: extensionForMime(sourceMimeType, file.name),
+        isVideoSource: true,
+        durationSec: safeDuration,
+        title: initialMeta.title,
+        speaker: initialMeta.speaker,
+        description: initialMeta.description,
+        chunks: [
+          {
+            chunkIndex: 0,
+            byteStart: 0,
+            byteEnd: file.size,
+            startSec: 0,
+            durationSec: Number(safeDuration.toFixed(2)),
+          },
+        ],
+        completedChunks: {},
+        status: 'running',
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      savePendingTranscribeJob(job);
+      return { job, transcribeBlob: file };
+    }
+
+    throw new Error(
+      'Could not extract the audio track from this large video file. Try an MP4 with AAC audio, or attach an SRT/VTT subtitle file instead.'
+    );
+  }
+
+  // Also allow M4A (AAC in MP4 container) to benefit from streaming demux when large!
+  if (
+    (file.name.toLowerCase().endsWith('.m4a') || file.type === 'audio/mp4' || file.type === 'audio/x-m4a') &&
+    file.size > 4 * 1024 * 1024
+  ) {
+    const extracted = await extractVideoAudioForTranscription(file, onStage);
+    if (extracted && extracted.chunks.length > 0) {
+      await saveAudioBlob(PENDING_AUDIO_ID, extracted.audioBlob);
+      const job: PendingTranscribeJob = {
+        jobId: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        fileName: file.name,
+        fileSize: file.size,
+        mimeType: extracted.mimeType,
+        sourceMimeType,
+        chunkExtension: extracted.extension,
+        isVideoSource: false,
+        durationSec: durationSec > 0 ? durationSec : extracted.durationSec,
+        title: initialMeta.title,
+        speaker: initialMeta.speaker,
+        description: initialMeta.description,
+        chunks: extracted.chunks,
+        completedChunks: {},
+        status: 'running',
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      savePendingTranscribeJob(job);
+      return { job, transcribeBlob: extracted.audioBlob };
+    }
   }
 
   await saveAudioBlob(PENDING_AUDIO_ID, file);
@@ -218,7 +377,10 @@ export async function createOrResumePendingJob(
     jobId: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     fileName: file.name,
     fileSize: file.size,
-    mimeType: file.type || 'audio/mpeg',
+    mimeType: sourceMimeType,
+    sourceMimeType,
+    chunkExtension: extensionForMime(sourceMimeType, file.name),
+    isVideoSource: false,
     durationSec: durationSec > 0 ? durationSec : chunks.reduce((a, c) => a + c.durationSec, 0),
     title: initialMeta.title,
     speaker: initialMeta.speaker,
@@ -230,12 +392,12 @@ export async function createOrResumePendingJob(
     updatedAt: Date.now(),
   };
   savePendingTranscribeJob(job);
-  return job;
+  return { job, transcribeBlob: file };
 }
 
 export async function runResumableTranscription(params: {
   job: PendingTranscribeJob;
-  file: File;
+  file: Blob;
   clientApiKey: string;
   signal: AbortSignal;
   onProgress: (progress: TranscriptionProgress, job: PendingTranscribeJob) => void;
@@ -260,6 +422,7 @@ export async function runResumableTranscription(params: {
   const initialDoneCount = totalChunks - pendingIndices.length;
   let sessionCompletedCount = 0;
   let latestSentence = '';
+  const chunkExt = job.chunkExtension || extensionForMime(job.mimeType || 'audio/mpeg', job.fileName);
 
   const emitProgress = (stageLabel: string) => {
     const completedCount = Object.keys(job.completedChunks).length;
@@ -292,10 +455,12 @@ export async function runResumableTranscription(params: {
 
   emitProgress(
     initialDoneCount > 0
-      ? `Resuming from chunk ${initialDoneCount + 1} of ${totalChunks}...`
+      ? `Resuming from segment ${initialDoneCount + 1} of ${totalChunks}...`
       : totalChunks > 1
-        ? `Split into ${totalChunks} parallel segments — transcribing...`
-        : 'Transcribing audio with timestamps...'
+        ? job.isVideoSource
+          ? `Audio track extracted into ${totalChunks} parallel segments — transcribing...`
+          : `Split into ${totalChunks} parallel segments — transcribing...`
+        : 'Transcribing audio track with timestamps...'
   );
 
   let nextQueuePos = 0;
@@ -310,7 +475,7 @@ export async function runResumableTranscription(params: {
       if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
       try {
         const fd = new FormData();
-        fd.append('audio', slice, `chunk-${chunk.chunkIndex}.mp3`);
+        fd.append('audio', slice, `chunk-${chunk.chunkIndex}.${chunkExt}`);
         fd.append('chunkStartSec', String(chunk.startSec));
         fd.append('chunkDurationSec', String(chunk.durationSec));
         if (includeMetadata) fd.append('includeMetadata', 'true');
@@ -331,7 +496,7 @@ export async function runResumableTranscription(params: {
             onNeedsApiKey();
             throw new Error(data.error || 'Gemini API key required.');
           }
-          throw new Error(data?.error || `Chunk ${chunk.chunkIndex + 1} failed.`);
+          throw new Error(data?.error || `Segment ${chunk.chunkIndex + 1} failed.`);
         }
 
         const chunkSentences: TranscriptSentence[] = Array.isArray(data.sentences) ? data.sentences : [];
@@ -352,7 +517,7 @@ export async function runResumableTranscription(params: {
         return;
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') throw err;
-        lastErr = err instanceof Error ? err : new Error('Chunk transcription error');
+        lastErr = err instanceof Error ? err : new Error('Segment transcription error');
         if (lastErr.message.toLowerCase().includes('api key')) throw lastErr;
         if (attempt < 2) {
           await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
@@ -390,7 +555,7 @@ export async function runResumableTranscription(params: {
 
   const merged = mergeCompletedChunkSentences(job);
   if (merged.length === 0) {
-    throw new Error('No spoken sentences were detected in this audio file.');
+    throw new Error('No spoken sentences were detected in this recording.');
   }
 
   job.status = 'completed';

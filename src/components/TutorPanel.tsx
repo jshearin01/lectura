@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Bookmark,
   BookmarkCheck,
+  Camera,
+  CameraOff,
   ExternalLink,
   Eye,
   EyeOff,
@@ -12,12 +14,14 @@ import {
   MicOff,
   Play,
   Radio,
+  RefreshCw,
   Send,
   SlidersHorizontal,
   Square,
   Trash2,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type {
   GroundingSource,
@@ -28,11 +32,15 @@ import type {
   SpoilerMode,
   TutorStyle,
 } from '../types';
+import type { CapturedVideoFrame } from '../lib/mediaUtils';
 import { formatTime } from '../lib/transcriptParser';
 import { GeminiLiveVoiceEngine } from '../lib/liveAudioEngine';
 
 interface TutorPanelProps {
   lecture: LectureRecord;
+  isVideo: boolean;
+  includeVideoFrame: boolean;
+  capturedFrame: CapturedVideoFrame | null;
   currentTimeSec: number;
   currentSentenceIndex: number;
   isLecturePlaying: boolean;
@@ -54,6 +62,8 @@ interface TutorPanelProps {
   onTutorStyleChange: (style: TutorStyle) => void;
   onInteractionModeChange: (mode: InteractionMode) => void;
   onWebSearchEnabledChange: (enabled: boolean) => void;
+  onIncludeVideoFrameChange: (enabled: boolean) => void;
+  onCaptureVideoFrame: () => CapturedVideoFrame | null;
   onLiveActiveChange: (active: boolean) => void;
   onPauseLecture: () => void;
   onResumeLecture: () => void;
@@ -65,15 +75,25 @@ interface TutorPanelProps {
   onNotify: (msg: string) => void;
 }
 
-const STARTER_PROMPTS = [
+const AUDIO_STARTER_PROMPTS = [
   'Explain what was just said in plain English',
   'Give me a concrete real-world example',
   'How does this connect to earlier points?',
   'Quiz me on what I just heard',
 ];
 
+const VIDEO_STARTER_PROMPTS = [
+  "Explain what's on screen right now",
+  'Walk through the diagram or equation shown',
+  'Explain what was just said in plain English',
+  'How does this connect to earlier points?',
+];
+
 export const TutorPanel: React.FC<TutorPanelProps> = ({
   lecture,
+  isVideo,
+  includeVideoFrame,
+  capturedFrame,
   currentTimeSec,
   currentSentenceIndex,
   isLecturePlaying,
@@ -95,6 +115,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   onTutorStyleChange,
   onInteractionModeChange,
   onWebSearchEnabledChange,
+  onIncludeVideoFrameChange,
+  onCaptureVideoFrame,
   onLiveActiveChange,
   onPauseLecture,
   onResumeLecture,
@@ -107,6 +129,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 }) => {
   const [panelTab, setPanelTab] = useState<'active' | 'history'>('active');
   const [showMobileTune, setShowMobileTune] = useState(false);
+  const [isFrameLightboxOpen, setIsFrameLightboxOpen] = useState(false);
   const [draftInput, setDraftInput] = useState('');
   const [isSendingChat, setIsSendingChat] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(true);
@@ -168,6 +191,13 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       }
     }
   }, [liveAutoStartNonce]);
+
+  // If the viewer seeks to a new video frame while a Live Voice call is active, push it seamlessly
+  useEffect(() => {
+    if (isVideo && includeVideoFrame && isLiveRunning && capturedFrame && liveEngineRef.current) {
+      liveEngineRef.current.sendVideoFrame(capturedFrame.base64, capturedFrame.mimeType);
+    }
+  }, [capturedFrame?.capturedAtSec, isVideo, includeVideoFrame, isLiveRunning]);
 
   const stopTtsPlayback = () => {
     if (ttsAudioRef.current) {
@@ -328,6 +358,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       },
     });
 
+    const activeFrame =
+      isVideo && includeVideoFrame ? onCaptureVideoFrame() || capturedFrame : null;
+
     liveEngineRef.current = engine;
     await engine.start({
       lectureTitle: lecture.title,
@@ -338,6 +371,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       spoilerMode,
       tutorStyle,
       webSearchEnabled,
+      isVideo,
+      frameImage: activeFrame ? { data: activeFrame.base64, mimeType: activeFrame.mimeType } : null,
       priorThreadsSummary,
       voiceName: 'Aoede',
       apiKey: clientApiKey || undefined,
@@ -370,6 +405,32 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     }
   };
 
+  const handleToggleVideoFrame = () => {
+    const next = !includeVideoFrame;
+    onIncludeVideoFrameChange(next);
+    if (next) {
+      const fresh = onCaptureVideoFrame();
+      if (fresh && isLiveRunning && liveEngineRef.current) {
+        liveEngineRef.current.sendVideoFrame(fresh.base64, fresh.mimeType);
+        onNotify('Shared current video frame with your live tutor.');
+      }
+    }
+  };
+
+  const handleRefreshVideoFrame = () => {
+    const fresh = onCaptureVideoFrame();
+    if (!fresh) {
+      onNotify('Video frame not ready yet — play or seek the video first.');
+      return;
+    }
+    if (isLiveRunning && liveEngineRef.current) {
+      liveEngineRef.current.sendVideoFrame(fresh.base64, fresh.mimeType);
+      onNotify(`Updated live tutor with frame at ${formatTime(fresh.capturedAtSec)}.`);
+    } else {
+      onNotify(`Captured frame at ${formatTime(fresh.capturedAtSec)}.`);
+    }
+  };
+
   const sendChatQuestion = async (questionText: string, forceSpeak = false) => {
     const trimmed = questionText.trim();
     if (!trimmed || isSendingChat) return;
@@ -383,7 +444,13 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     stopTtsPlayback();
     setDraftInput('');
 
+    const activeFrame =
+      isVideo && includeVideoFrame ? onCaptureVideoFrame() || capturedFrame : null;
+
     if (interactionMode === 'live' && isLiveRunning && liveEngineRef.current) {
+      if (activeFrame) {
+        liveEngineRef.current.sendVideoFrame(activeFrame.base64, activeFrame.mimeType);
+      }
       liveInputAccRef.current = trimmed;
       setLiveInputDraft(trimmed);
       liveEngineRef.current.sendText(trimmed);
@@ -414,6 +481,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           spoilerMode,
           tutorStyle,
           webSearchEnabled,
+          isVideo,
+          frameImage: activeFrame
+            ? { data: activeFrame.base64, mimeType: activeFrame.mimeType }
+            : undefined,
           priorThreadsSummary,
           messages: activeMessages,
           userMessage: trimmed,
@@ -589,6 +660,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             <span className="mobile-anchor-pills">
               · {spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full'} ·{' '}
               {tutorStyle === 'concise' ? 'Concise' : tutorStyle === 'socratic' ? 'Socratic' : 'Deep'}
+              {isVideo && includeVideoFrame ? ' · Screen' : ''}
               {webSearchEnabled ? ' · Web' : ''}
             </span>
           </span>
@@ -621,6 +693,42 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
         <p className="anchor-snippet">
           “{currentSentence ? currentSentence.text : 'Play or select any sentence to anchor your tutor.'}”
         </p>
+
+        {isVideo && includeVideoFrame && capturedFrame && (
+          <div className="frame-context-strip">
+            <button
+              type="button"
+              className="frame-thumb-btn"
+              onClick={() => setIsFrameLightboxOpen(true)}
+              title="Preview the paused video frame shared with the AI tutor"
+            >
+              <img
+                src={capturedFrame.dataUrl}
+                alt={`Paused video frame at ${formatTime(capturedFrame.capturedAtSec)}`}
+                className="frame-thumb-img"
+              />
+            </button>
+            <div className="frame-context-copy">
+              <span className="frame-context-title">
+                <Camera size={12} />
+                <span>Screen frame shared · {formatTime(capturedFrame.capturedAtSec)}</span>
+              </span>
+              <span className="frame-context-sub">
+                AI can read slides, equations, code &amp; diagrams
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              style={{ width: 30, height: 30, flexShrink: 0 }}
+              onClick={handleRefreshVideoFrame}
+              title="Re-capture current video frame"
+              aria-label="Re-capture current video frame"
+            >
+              <RefreshCw size={13} />
+            </button>
+          </div>
+        )}
 
         <div className="tutor-controls-grid">
           <div className="segmented-control" role="group" aria-label="Spoiler protection mode">
@@ -659,6 +767,24 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               </button>
             ))}
           </div>
+
+          {isVideo && (
+            <button
+              id="btn-toggle-video-frame"
+              type="button"
+              className={`web-search-toggle ${includeVideoFrame ? 'active' : ''}`}
+              onClick={handleToggleVideoFrame}
+              aria-pressed={includeVideoFrame}
+              title={
+                includeVideoFrame
+                  ? 'Automatically sends the paused video frame to the AI tutor'
+                  : 'Paused video frame is not sent (transcript-only mode)'
+              }
+            >
+              {includeVideoFrame ? <Camera size={13} /> : <CameraOff size={13} />}
+              <span>Screen: {includeVideoFrame ? 'On' : 'Off'}</span>
+            </button>
+          )}
 
           <button
             id="btn-toggle-web-search"
@@ -885,7 +1011,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   {liveError ? (
                     <span style={{ color: 'var(--danger)' }}>{liveError}</span>
                   ) : isLiveRunning ? (
-                    `Anchored at S#${currentSentenceIndex + 1} (${spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full Context'}${webSearchEnabled ? ' · Web Search' : ''})`
+                    `Anchored at S#${currentSentenceIndex + 1} (${spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full Context'}${isVideo && includeVideoFrame ? ' · Screen Shared' : ''}${webSearchEnabled ? ' · Web Search' : ''})`
+                  ) : isVideo && includeVideoFrame ? (
+                    'Hands-free voice Q&A — tutor sees your paused video frame.'
                   ) : webSearchEnabled ? (
                     'Hands-free voice Q&A with live Google Search grounding.'
                   ) : (
@@ -927,12 +1055,16 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   Ask anything about Sentence #{lecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0}
                 </p>
                 <p className="empty-tutor-sub">
-                  {spoilerMode === 'no-spoilers'
-                    ? 'Your tutor knows every word played so far and avoids spoiling upcoming points.'
-                    : 'Your tutor can connect this exact moment with concepts from anywhere in the lecture.'}
+                  {isVideo && includeVideoFrame
+                    ? spoilerMode === 'no-spoilers'
+                      ? 'Your tutor sees the paused video frame and everything spoken so far without spoiling what comes next.'
+                      : 'Your tutor sees the paused video frame and can connect it with anywhere in the lecture.'
+                    : spoilerMode === 'no-spoilers'
+                      ? 'Your tutor knows every word played so far and avoids spoiling upcoming points.'
+                      : 'Your tutor can connect this exact moment with concepts from anywhere in the lecture.'}
                 </p>
                 <div className="prompt-chips">
-                  {STARTER_PROMPTS.map((prompt) => (
+                  {(isVideo && includeVideoFrame ? VIDEO_STARTER_PROMPTS : AUDIO_STARTER_PROMPTS).map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
@@ -1097,6 +1229,49 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             </form>
           </div>
         </>
+      )}
+
+      {isFrameLightboxOpen && capturedFrame && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setIsFrameLightboxOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Paused video frame preview"
+        >
+          <div
+            className="modal-panel"
+            style={{ maxWidth: 820 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2 className="modal-title" style={{ fontSize: '1.05rem' }}>
+                Frame Shared with AI Tutor ({formatTime(capturedFrame.capturedAtSec)})
+              </h2>
+              <button
+                type="button"
+                className="btn btn-icon btn-ghost"
+                onClick={() => setIsFrameLightboxOpen(false)}
+                aria-label="Close frame preview"
+              >
+                <X size={19} />
+              </button>
+            </div>
+            <div className="modal-body" style={{ padding: 14 }}>
+              <img
+                src={capturedFrame.dataUrl}
+                alt={`Captured video frame at ${formatTime(capturedFrame.capturedAtSec)}`}
+                style={{
+                  width: '100%',
+                  height: 'auto',
+                  borderRadius: 'var(--radius-md)',
+                  display: 'block',
+                  background: '#141311',
+                }}
+              />
+            </div>
+          </div>
+        </div>
       )}
     </aside>
   );

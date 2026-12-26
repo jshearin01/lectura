@@ -3,6 +3,7 @@ import {
   Check,
   FileAudio,
   FileText,
+  Film,
   Loader2,
   Lock,
   Package,
@@ -14,13 +15,18 @@ import {
   X,
 } from 'lucide-react';
 import type { ParsedPodcastFeed, PodcastFeedRecord, TranscriptSentence } from '../types';
+import {
+  UPLOAD_MEDIA_ACCEPT,
+  isVideoBlob,
+  measureMediaDuration,
+} from '../lib/mediaUtils';
 import { extractTranscriptMetadata, formatTime, parseTranscriptInput } from '../lib/transcriptParser';
 import { unpackLectureBundleFile, type UnpackedBundle } from '../lib/lectureBundle';
 import {
   clearPendingTranscribeJob,
   createOrResumePendingJob,
-  loadPendingTranscribeAudio,
   loadPendingTranscribeJob,
+  loadPendingTranscribeMedia,
   mergeCompletedChunkSentences,
   runResumableTranscription,
   type PendingTranscribeJob,
@@ -35,6 +41,7 @@ interface UploadModalProps {
   initialMode?: UploadModalMode;
   autoResumePending?: boolean;
   isSignedIn: boolean;
+  isCloudSyncConfigured?: boolean;
   serverAiConfigured: boolean;
   clientApiKey: string;
   subscribedFeeds: PodcastFeedRecord[];
@@ -55,29 +62,12 @@ interface UploadModalProps {
   onMarkEpisodeImported: (feedUrl: string, guid: string) => Promise<void>;
 }
 
-function measureAudioDuration(file: File): Promise<number> {
-  return new Promise((resolve) => {
-    const url = URL.createObjectURL(file);
-    const audio = new Audio();
-    audio.preload = 'metadata';
-    audio.onloadedmetadata = () => {
-      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
-      URL.revokeObjectURL(url);
-      resolve(dur);
-    };
-    audio.onerror = () => {
-      URL.revokeObjectURL(url);
-      resolve(0);
-    };
-    audio.src = url;
-  });
-}
-
 export const UploadModal: React.FC<UploadModalProps> = ({
   isOpen,
   initialMode = 'create',
   autoResumePending = false,
   isSignedIn,
+  isCloudSyncConfigured = true,
   serverAiConfigured,
   clientApiKey,
   subscribedFeeds,
@@ -118,6 +108,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const resumedOnceRef = useRef(false);
 
   const isLocked = isTranscribing || isPodcastBusy;
+  const isSelectedVideo = isVideoBlob(audioFile);
 
   const handlePodcastBusyChange = useCallback((busy: boolean, label?: string) => {
     setIsPodcastBusy(busy);
@@ -159,7 +150,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [isOpen, isLocked, onClose]);
 
-  const executeJob = async (job: PendingTranscribeJob, file: File) => {
+  const executeJob = async (job: PendingTranscribeJob, transcribeBlob: Blob) => {
     if (!serverAiConfigured && !clientApiKey) {
       onOpenApiKey();
       return;
@@ -175,7 +166,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     try {
       const { job: finishedJob, sentences } = await runResumableTranscription({
         job,
-        file,
+        file: transcribeBlob,
         clientApiKey,
         signal: controller.signal,
         onNeedsApiKey: onOpenApiKey,
@@ -191,7 +182,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       if (finishedJob.title) setTitle(finishedJob.title);
       if (finishedJob.speaker) setSpeaker(finishedJob.speaker);
       if (finishedJob.description) setDescription(finishedJob.description);
-      setResumedBanner(null);
+      setResumedBanner(
+        finishedJob.isVideoSource && !audioFile
+          ? 'Transcription finished! Re-select your video file above to save and start watching.'
+          : null
+      );
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {
         return;
@@ -217,13 +212,15 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     setModalMode('create');
     setTranscriptTab('auto');
 
-    void loadPendingTranscribeAudio().then((cachedFile) => {
-      if (!cachedFile) {
+    void loadPendingTranscribeMedia().then((cached) => {
+      if (!cached) {
         void clearPendingTranscribeJob();
         return;
       }
 
-      setAudioFile(cachedFile);
+      if (cached.originalFile) {
+        setAudioFile(cached.originalFile);
+      }
       setDurationSec(pending.durationSec);
       if (pending.title) setTitle(pending.title);
       if (pending.speaker) setSpeaker(pending.speaker);
@@ -245,14 +242,18 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           latestSentence: merged[merged.length - 1]?.text || '',
           stageLabel: `Restored finished transcript (${merged.length} sentences). Ready to save!`,
         });
-        setResumedBanner('Restored your finished transcription from before refresh.');
+        setResumedBanner(
+          cached.originalFile
+            ? 'Restored your finished transcription from before refresh.'
+            : 'Restored your finished transcript! Re-select your video file above to save & watch.'
+        );
       } else {
         setResumedBanner(
           `Resuming transcription from segment ${doneCount + 1} of ${total} (${Math.round(
             (doneCount / total) * 100
           )}% already saved).`
         );
-        void executeJob(pending, cachedFile);
+        void executeJob(pending, cached.transcribeBlob);
       }
     });
   }, [isOpen, autoResumePending, isTranscribing, serverAiConfigured, clientApiKey]);
@@ -334,11 +335,21 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     setResumedBanner(null);
     setTxProgress(null);
     setAudioFile(file);
-    setAutoSentences([]);
+    // Keep any already-completed restored transcript if user is simply re-attaching the matching video file
+    const pending = loadPendingTranscribeJob();
+    const isReattachingFinished =
+      pending &&
+      pending.status === 'completed' &&
+      pending.fileName === file.name &&
+      pending.fileSize === file.size &&
+      autoSentences.length > 0;
+    if (!isReattachingFinished) {
+      setAutoSentences([]);
+    }
     if (!title.trim()) {
       setTitle(file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' '));
     }
-    const dur = await measureAudioDuration(file);
+    const dur = await measureMediaDuration(file);
     setDurationSec(Number(dur.toFixed(2)));
   };
 
@@ -356,24 +367,69 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   const handleAutoTranscribe = async () => {
     if (!audioFile) {
-      setError('Select an MP3 or audio file first.');
+      setError('Select a video (MP4, WebM, MOV) or audio (MP3, M4A, WAV) file first.');
       return;
     }
     if (!serverAiConfigured && !clientApiKey) {
       onOpenApiKey();
       return;
     }
-    if (audioFile.size > 120 * 1024 * 1024) {
-      setError('Audio file exceeds 120 MB. Please compress or attach an existing transcript.');
+    const isVid = isVideoBlob(audioFile);
+    const maxBytes = isVid ? 2048 * 1024 * 1024 : 150 * 1024 * 1024;
+    if (audioFile.size > maxBytes) {
+      setError(
+        isVid
+          ? 'Video file exceeds 2 GB. Please attach an SRT/VTT subtitle file instead.'
+          : 'Audio file exceeds 150 MB. Please compress or attach an existing transcript.'
+      );
       return;
     }
 
-    const job = await createOrResumePendingJob(audioFile, durationSec, {
-      title: title.trim(),
-      speaker: speaker.trim(),
-      description: description.trim(),
+    setError(null);
+    setIsTranscribing(true);
+    setTxProgress({
+      completedCount: 0,
+      totalChunks: 1,
+      percent: 2,
+      sentencesSoFar: 0,
+      elapsedSec: 0,
+      etaSec: null,
+      latestSentence: '',
+      stageLabel: isVid ? 'Inspecting video container...' : 'Preparing audio segments...',
     });
-    await executeJob(job, audioFile);
+
+    try {
+      const { job, transcribeBlob } = await createOrResumePendingJob(
+        audioFile,
+        durationSec,
+        {
+          title: title.trim(),
+          speaker: speaker.trim(),
+          description: description.trim(),
+        },
+        (stageLabel) => {
+          setTxProgress((prev) => ({
+            completedCount: prev?.completedCount ?? 0,
+            totalChunks: prev?.totalChunks ?? 1,
+            percent: Math.max(4, prev?.percent ?? 4),
+            sentencesSoFar: prev?.sentencesSoFar ?? 0,
+            elapsedSec: prev?.elapsedSec ?? 0,
+            etaSec: null,
+            latestSentence: '',
+            stageLabel,
+          }));
+        }
+      );
+      await executeJob(job, transcribeBlob);
+    } catch (err: unknown) {
+      setIsTranscribing(false);
+      setTxProgress(null);
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not prepare this recording for transcription.'
+      );
+    }
   };
 
   const handleCancelAndDiscard = async () => {
@@ -410,7 +466,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
 
     if (!audioFile) {
-      setError('Please select an MP3 or audio file.');
+      setError('Please select an MP4/WebM/MOV video or MP3/M4A/WAV audio file.');
       return;
     }
     if (activeSentences.length === 0) {
@@ -519,8 +575,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   setError(null);
                 }}
               >
-                <FileAudio size={13} />
-                <span>MP3</span>
+                <Film size={13} />
+                <span>Audio / Video</span>
               </button>
               <button
                 id="btn-mode-podcasts"
@@ -608,8 +664,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     </div>
                     <div style={{ fontSize: '0.78rem', color: 'var(--teal)', marginTop: 4, fontWeight: 500 }}>
                       {unpackedBundle.audioFile
-                        ? `MP3 audio included (${(unpackedBundle.audioFile.size / (1024 * 1024)).toFixed(1)} MB)`
-                        : 'Transcript-only bundle (no audio file included)'}
+                        ? `${isVideoBlob(unpackedBundle.audioFile) ? 'Video' : 'Audio'} included (${(
+                            unpackedBundle.audioFile.size /
+                            (1024 * 1024)
+                          ).toFixed(1)} MB)`
+                        : 'Transcript-only bundle (no media file included)'}
                       {unpackedBundle.manifest.threads.length > 0 &&
                         ` · ${unpackedBundle.manifest.threads.length} Q&A ${
                           unpackedBundle.manifest.threads.length === 1 ? 'marker' : 'markers'
@@ -621,7 +680,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     <Package size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
                     <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Tap to pick a .lectura.zip bundle</div>
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 2 }}>
-                      Restores MP3 audio, synced transcript, and timeline Q&amp;A threads in one tap
+                      Restores video/audio, synced transcript, and timeline Q&amp;A threads in one tap
                     </div>
                   </div>
                 )}
@@ -629,9 +688,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             </div>
           ) : (
             <>
-              {/* Step 1: Pick MP3 */}
+              {/* Step 1: Pick Video or Audio */}
               <div>
-                <span className="field-label">1. Audio Recording (MP3, M4A, WAV)</span>
+                <span className="field-label">1. Video or Audio Recording (MP4, WebM, MOV, MP3, M4A, WAV)</span>
                 <label
                   className={`dropzone ${audioFile ? 'has-file' : ''}`}
                   style={{
@@ -643,25 +702,32 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   <input
                     id="input-upload-mp3"
                     type="file"
-                    accept="audio/*,.mp3,.wav,.m4a,.ogg,.zip"
+                    accept={UPLOAD_MEDIA_ACCEPT}
                     disabled={isTranscribing}
                     style={{ display: 'none' }}
                     onChange={(e) => void handleAudioPick(e.target.files?.[0] || null)}
                   />
-                  <FileAudio size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
+                  {isSelectedVideo ? (
+                    <Film size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
+                  ) : (
+                    <FileAudio size={24} style={{ color: 'var(--accent)', marginBottom: 6 }} />
+                  )}
                   {audioFile ? (
                     <div>
                       <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>{audioFile.name}</div>
                       <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {isSelectedVideo ? 'Video · ' : 'Audio · '}
                         {(audioFile.size / (1024 * 1024)).toFixed(1)} MB
-                        {durationSec > 0 ? ` · ${formatTime(durationSec)}` : ''} · Cached locally on device
+                        {durationSec > 0 ? ` · ${formatTime(durationSec)}` : ''} · Stays local on device
                       </div>
                     </div>
                   ) : (
                     <div>
-                      <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Tap to select an MP3 lecture</div>
+                      <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>
+                        Tap to select an MP4 video or MP3 audio lecture
+                      </div>
                       <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 2 }}>
-                        Long MP3s are automatically split into parallel chunks with resumable progress
+                        Long videos extract only their audio track locally for fast parallel transcription
                       </div>
                     </div>
                   )}
@@ -886,10 +952,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     ? 'Importing...'
                     : 'Saving...'
                   : modalMode === 'import'
-                    ? isSignedIn
+                    ? isSignedIn || !isCloudSyncConfigured
                       ? 'Import & Open Lecture'
                       : 'Sign in with Google & Import'
-                    : isSignedIn
+                    : isSignedIn || !isCloudSyncConfigured
                       ? 'Save & Open Lecture'
                       : 'Sign in with Google & Save'}
             </button>

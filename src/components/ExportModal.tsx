@@ -3,12 +3,14 @@ import {
   Download,
   FileAudio,
   FileText,
+  Film,
   Loader2,
   Package,
   Share2,
   X,
 } from 'lucide-react';
 import type { LectureRecord, QaThreadRecord } from '../types';
+import { isVideoLecture } from '../lib/mediaUtils';
 import {
   buildLectureBundleFile,
   sentencesToSrt,
@@ -41,6 +43,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   if (!isOpen || !lecture) return null;
 
   const baseSlug = slugifyFilename(lecture.title);
+  const isVideo = isVideoLecture(lecture);
+  const mediaLabel = isVideo ? 'video' : 'MP3 audio';
 
   const handleExportBundle = async (preferShare: boolean) => {
     setError(null);
@@ -63,8 +67,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         triggerFileDownload(bundleFile, bundleFile.name);
         onNotify(
           audioBlob
-            ? `Downloaded ${bundleFile.name} (MP3 + transcript + ${threads.length} Q&As).`
-            : `Downloaded ${bundleFile.name} (transcript + ${threads.length} Q&As; no local MP3 cached).`
+            ? `Downloaded ${bundleFile.name} (${mediaLabel} + transcript + ${threads.length} Q&As).`
+            : `Downloaded ${bundleFile.name} (transcript + ${threads.length} Q&As; no local ${isVideo ? 'video' : 'audio'} cached).`
         );
       }
       onClose();
@@ -85,14 +89,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     try {
       const blob = await resolveAudioBlob(lecture);
       if (!blob) {
-        setError('No MP3 is cached on this device for this lecture yet.');
+        setError(`No ${isVideo ? 'video file' : 'MP3'} is cached on this device for this lecture yet.`);
         return;
       }
-      const filename = lecture.audioFileName || `${baseSlug}.mp3`;
+      const filename = lecture.audioFileName || `${baseSlug}.${isVideo ? 'mp4' : 'mp3'}`;
       triggerFileDownload(blob, filename);
       onNotify(`Downloaded ${filename}`);
     } catch {
-      setError('Could not download audio file.');
+      setError(`Could not download ${isVideo ? 'video' : 'audio'} file.`);
     } finally {
       setBusyAction(null);
     }
@@ -148,7 +152,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <span>Portable Bundle (.lectura.zip)</span>
             </div>
             <p style={{ margin: '6px 0 12px', fontSize: '0.84rem', lineHeight: 1.5, color: 'var(--text-secondary)' }}>
-              Packages the <strong>MP3 audio</strong>, all <strong>{lecture.sentenceCount} synced sentences</strong> ({formatTime(lecture.durationSec)}), and <strong>{threads.length} Q&amp;A markers</strong> into one standard ZIP file. AirDrop, message, or email it to your phone and tap <strong>Upload / Import</strong> to restore everything in one tap.
+              Packages the <strong>{mediaLabel}</strong>, all <strong>{lecture.sentenceCount} synced sentences</strong> ({formatTime(lecture.durationSec)}), and <strong>{threads.length} Q&amp;A markers</strong> into one standard ZIP file. AirDrop, message, or email it to another device and tap <strong>Upload / Import</strong> to restore everything in one tap.
             </p>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               <button
@@ -187,8 +191,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 disabled={busyAction !== null}
                 onClick={() => void handleDownloadMp3()}
               >
-                {busyAction === 'mp3' ? <Loader2 size={14} className="spin" /> : <FileAudio size={14} />}
-                <span>MP3 Audio</span>
+                {busyAction === 'mp3' ? (
+                  <Loader2 size={14} className="spin" />
+                ) : isVideo ? (
+                  <Film size={14} />
+                ) : (
+                  <FileAudio size={14} />
+                )}
+                <span>{isVideo ? 'Video File' : 'MP3 Audio'}</span>
               </button>
 
               <button

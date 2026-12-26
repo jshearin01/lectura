@@ -78,7 +78,7 @@ export const MobilePlayerDock: React.FC<MobilePlayerDockProps> = ({
   };
 
   return (
-    <div className="mobile-dock" role="region" aria-label="Mobile audio player">
+    <div className="mobile-dock" role="region" aria-label="Mobile media player">
       {resumePromptSec !== null && !isPlaying && hasAudio && (
         <button
           type="button"
@@ -98,7 +98,7 @@ export const MobilePlayerDock: React.FC<MobilePlayerDockProps> = ({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         role="slider"
-        aria-label="Audio playback position"
+        aria-label="Playback position"
         aria-valuemin={0}
         aria-valuemax={Math.round(safeDuration)}
         aria-valuenow={Math.round(currentTimeSec)}
