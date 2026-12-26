@@ -34,7 +34,11 @@ import type {
 } from '../types';
 import type { CapturedVideoFrame } from '../lib/mediaUtils';
 import { formatTime } from '../lib/transcriptParser';
-import { GeminiLiveVoiceEngine } from '../lib/liveAudioEngine';
+import {
+  GeminiLiveVoiceEngine,
+  type LiveSessionContext,
+  type LiveStatus,
+} from '../lib/liveAudioEngine';
 
 interface TutorPanelProps {
   lecture: LectureRecord;
@@ -140,7 +144,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [isTranscribingVoice, setIsTranscribingVoice] = useState(false);
-  const [liveStatus, setLiveStatus] = useState<'idle' | 'connecting' | 'listening' | 'speaking' | 'error'>('idle');
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>('idle');
   const [liveMuted, setLiveMuted] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveInputDraft, setLiveInputDraft] = useState('');
@@ -157,17 +161,70 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const liveInputAccRef = useRef('');
   const liveOutputAccRef = useRef('');
   const liveSourcesRef = useRef<GroundingSource[]>([]);
+  const liveResumptionRef = useRef<{ key: string; handle: string; updatedAt: number } | null>(null);
   const prevAutoStartNonceRef = useRef(liveAutoStartNonce);
 
   const currentSentence = lecture.sentences[currentSentenceIndex] || null;
   const isLiveRunning =
-    liveStatus === 'connecting' || liveStatus === 'listening' || liveStatus === 'speaking';
+    liveStatus === 'connecting' ||
+    liveStatus === 'reconnecting' ||
+    liveStatus === 'listening' ||
+    liveStatus === 'speaking';
   const aiReady = serverAiConfigured || Boolean(clientApiKey);
 
   const priorThreadsSummary = threads
     .slice(0, 6)
     .map((t) => `- At Sentence #${t.anchorSentenceIndex + 1} (${formatTime(t.anchorTimeSec)}): "${t.title}"`)
     .join('\n');
+
+  const sessionScopeKey = `${lecture.id}:${spoilerMode}:${tutorStyle}:${webSearchEnabled ? '1' : '0'}`;
+  const prevThreadIdRef = useRef<string | null>(activeThreadId);
+
+  useEffect(() => {
+    if (prevThreadIdRef.current !== activeThreadId) {
+      const wasDraftPromoted = prevThreadIdRef.current === null && activeThreadId !== null && isLiveRunning;
+      prevThreadIdRef.current = activeThreadId;
+      if (!wasDraftPromoted) {
+        liveResumptionRef.current = null;
+      }
+    }
+  }, [activeThreadId, isLiveRunning]);
+
+  // Keep fresh refs so long-lived Live Voice callbacks & auto-reconnects never use stale closures
+  const latestPropsRef = useRef({
+    lecture,
+    isVideo,
+    includeVideoFrame,
+    capturedFrame,
+    currentTimeSec,
+    currentSentenceIndex,
+    spoilerMode,
+    tutorStyle,
+    webSearchEnabled,
+    activeMessages,
+    priorThreadsSummary,
+    clientApiKey,
+    sessionScopeKey,
+    onCaptureVideoFrame,
+    onAppendMessages,
+  });
+  latestPropsRef.current = {
+    lecture,
+    isVideo,
+    includeVideoFrame,
+    capturedFrame,
+    currentTimeSec,
+    currentSentenceIndex,
+    spoilerMode,
+    tutorStyle,
+    webSearchEnabled,
+    activeMessages,
+    priorThreadsSummary,
+    clientApiKey,
+    sessionScopeKey,
+    onCaptureVideoFrame,
+    onAppendMessages,
+  };
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -179,6 +236,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
   // Clean up voice resources on unmount or lecture change
   useEffect(() => {
+    liveResumptionRef.current = null;
     return () => {
       liveEngineRef.current?.stop(false);
       stopTtsPlayback();
@@ -294,8 +352,45 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       });
     }
     if (batch.length > 0) {
-      await onAppendMessages(batch, 'live');
+      await latestPropsRef.current.onAppendMessages(batch, 'live');
     }
+  };
+
+  const buildLiveSessionContext = (): LiveSessionContext => {
+    const cur = latestPropsRef.current;
+    const activeFrame =
+      cur.isVideo && cur.includeVideoFrame
+        ? cur.onCaptureVideoFrame() || cur.capturedFrame
+        : null;
+
+    // Reuse cached Gemini resumption handle if it belongs to this same thread/settings
+    // and is fresh (within 9 minutes). Otherwise fall back cleanly to full messages history.
+    const cached = liveResumptionRef.current;
+    const isFreshHandle =
+      cached &&
+      cached.key === cur.sessionScopeKey &&
+      Date.now() - cached.updatedAt < 9 * 60 * 1000;
+
+    return {
+      lectureTitle: cur.lecture.title,
+      speaker: cur.lecture.speaker,
+      sentences: cur.lecture.sentences,
+      currentSentenceIndex: cur.currentSentenceIndex,
+      currentTimeSec: cur.currentTimeSec,
+      spoilerMode: cur.spoilerMode,
+      tutorStyle: cur.tutorStyle,
+      webSearchEnabled: cur.webSearchEnabled,
+      isVideo: cur.isVideo,
+      frameImage: activeFrame ? { data: activeFrame.base64, mimeType: activeFrame.mimeType } : null,
+      priorThreadsSummary: cur.priorThreadsSummary,
+      messages: cur.activeMessages.slice(-20).map((m) => ({
+        role: m.role,
+        text: m.text,
+      })),
+      resumptionHandle: isFreshHandle ? cached.handle : null,
+      voiceName: 'Aoede',
+      apiKey: cur.clientApiKey || undefined,
+    };
   };
 
   const startLiveVoice = async () => {
@@ -318,6 +413,25 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     const engine = new GeminiLiveVoiceEngine({
       onStatusChange: (status) => {
         setLiveStatus(status);
+        if (status === 'listening' || status === 'speaking') {
+          setLiveError(null);
+        }
+      },
+      onSessionResumption: (handle) => {
+        if (handle) {
+          liveResumptionRef.current = {
+            key: latestPropsRef.current.sessionScopeKey,
+            handle,
+            updatedAt: Date.now(),
+          };
+        } else {
+          liveResumptionRef.current = null;
+        }
+      },
+      onReconnecting: () => {
+        if (liveInputAccRef.current.trim() || liveOutputAccRef.current.trim()) {
+          void flushLiveTurnToThread();
+        }
       },
       onInputTranscript: (delta) => {
         liveInputAccRef.current += delta;
@@ -350,6 +464,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
         setAudioLevels({ input, output });
       },
       onError: (msg) => {
+        if (liveInputAccRef.current.trim() || liveOutputAccRef.current.trim()) {
+          void flushLiveTurnToThread();
+        }
         setLiveError(msg);
         setLiveStatus('error');
       },
@@ -362,25 +479,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       },
     });
 
-    const activeFrame =
-      isVideo && includeVideoFrame ? onCaptureVideoFrame() || capturedFrame : null;
-
     liveEngineRef.current = engine;
-    await engine.start({
-      lectureTitle: lecture.title,
-      speaker: lecture.speaker,
-      sentences: lecture.sentences,
-      currentSentenceIndex,
-      currentTimeSec,
-      spoilerMode,
-      tutorStyle,
-      webSearchEnabled,
-      isVideo,
-      frameImage: activeFrame ? { data: activeFrame.base64, mimeType: activeFrame.mimeType } : null,
-      priorThreadsSummary,
-      voiceName: 'Aoede',
-      apiKey: clientApiKey || undefined,
-    });
+    await engine.start(() => buildLiveSessionContext());
   };
 
   const stopLiveVoice = async () => {
@@ -675,7 +775,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 type="button"
                 className="btn btn-ghost btn-sm"
                 style={{ minHeight: 28, fontSize: '0.74rem', padding: '0 8px' }}
-                onClick={onStartFreshThread}
+                onClick={() => {
+                  liveResumptionRef.current = null;
+                  onStartFreshThread();
+                }}
                 title="Start a fresh Q&A thread at this timestamp"
               >
                 New
@@ -1000,7 +1103,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   className={`voice-orb-btn ${
                     liveStatus === 'speaking'
                       ? 'speaking'
-                      : liveStatus === 'connecting'
+                      : liveStatus === 'connecting' || liveStatus === 'reconnecting'
                         ? 'connecting'
                         : ''
                   }`}
@@ -1018,6 +1121,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 <div className="live-status-text">
                   {liveStatus === 'idle' && 'Tap to Pause & Talk Live'}
                   {liveStatus === 'connecting' && 'Connecting live tutor...'}
+                  {liveStatus === 'reconnecting' && 'Reconnecting live tutor...'}
                   {liveStatus === 'listening' && (liveMuted ? 'Microphone muted' : 'Listening — ask anything')}
                   {liveStatus === 'speaking' && 'Tutor speaking (interrupt anytime)'}
                   {liveStatus === 'error' && 'Live voice paused'}

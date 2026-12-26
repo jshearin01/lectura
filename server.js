@@ -953,20 +953,21 @@ wss.on('connection', (clientWs) => {
   };
 
   const closeUpstream = (code = 1000, reason = 'Session ended') => {
-    if (upstreamWs) {
+    const prev = upstreamWs;
+    upstreamWs = null;
+    setupDone = false;
+    if (prev) {
       try {
-        if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
-          upstreamWs.close(code, reason);
+        if (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING) {
+          prev.close(code, reason);
         }
       } catch {
         // ignore
       }
-      upstreamWs = null;
     }
-    setupDone = false;
   };
 
-  const connectUpstream = (startContext, modelIdx = 0) => {
+  const connectUpstream = (startContext, modelIdx = 0, allowResumption = true) => {
     closeUpstream(1000, 'Reconnecting');
     const sessionApiKey = GEMINI_API_KEY || String(startContext?.apiKey || '').trim();
     if (!sessionApiKey) {
@@ -984,10 +985,18 @@ wss.on('connection', (clientWs) => {
 
     const webSearchEnabled = Boolean(startContext?.webSearchEnabled);
     const initialFrame = sanitizeFrameImage(startContext?.frameImage);
+    const rawHandle =
+      allowResumption && typeof startContext?.resumptionHandle === 'string'
+        ? startContext.resumptionHandle.trim()
+        : '';
+    const resumptionHandle = rawHandle.length > 0 && rawHandle.length < 2048 ? rawHandle : '';
+    const conversationHistory =
+      !resumptionHandle && Array.isArray(startContext?.messages) ? startContext.messages : [];
 
     const systemPrompt = buildTutorSystemPrompt({
       ...startContext,
       webSearchEnabled,
+      conversationHistory,
       isVoice: true,
       isVideo: Boolean(startContext?.isVideo),
       hasVisualFrame: Boolean(initialFrame),
@@ -995,10 +1004,11 @@ wss.on('connection', (clientWs) => {
 
     const voiceName = startContext?.voiceName || 'Aoede';
 
-    upstreamWs = new WebSocket(wsUrl);
+    const thisUpstream = new WebSocket(wsUrl);
+    upstreamWs = thisUpstream;
 
-    upstreamWs.on('open', () => {
-      if (closed || !upstreamWs) return;
+    thisUpstream.on('open', () => {
+      if (closed || upstreamWs !== thisUpstream) return;
       const setupMsg = {
         setup: {
           model: `models/${modelName}`,
@@ -1013,16 +1023,20 @@ wss.on('connection', (clientWs) => {
           ...(webSearchEnabled ? { tools: [{ googleSearch: {} }] } : {}),
           inputAudioTranscription: {},
           outputAudioTranscription: {},
+          contextWindowCompression: {
+            slidingWindow: {},
+          },
+          sessionResumption: resumptionHandle ? { handle: resumptionHandle } : {},
           systemInstruction: {
             parts: [{ text: systemPrompt }],
           },
         },
       };
-      upstreamWs.send(JSON.stringify(setupMsg));
+      thisUpstream.send(JSON.stringify(setupMsg));
     });
 
-    upstreamWs.on('message', (raw) => {
-      if (closed) return;
+    thisUpstream.on('message', (raw) => {
+      if (closed || upstreamWs !== thisUpstream) return;
       let msg;
       try {
         msg = JSON.parse(raw.toString('utf8'));
@@ -1032,8 +1046,11 @@ wss.on('connection', (clientWs) => {
 
       if (msg.setupComplete) {
         setupDone = true;
-        if (initialFrame && upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
-          upstreamWs.send(
+        // Send the paused video frame on fresh sessions (and fallback sessions);
+        // resumed sessions already retain prior visual state, though sending the frame
+        // only when !resumptionHandle avoids unnecessary duplicate image tokens.
+        if (!resumptionHandle && initialFrame && thisUpstream.readyState === WebSocket.OPEN) {
+          thisUpstream.send(
             JSON.stringify({
               realtimeInput: {
                 video: {
@@ -1047,13 +1064,25 @@ wss.on('connection', (clientWs) => {
         safeSendClient({
           type: 'ready',
           model: modelName,
+          resumed: Boolean(resumptionHandle),
           webSearchEnabled,
           hasVisualFrame: Boolean(initialFrame),
         });
         return;
       }
 
+      if (msg.sessionResumptionUpdate) {
+        const { newHandle, resumable } = msg.sessionResumptionUpdate;
+        if (resumable && typeof newHandle === 'string' && newHandle) {
+          safeSendClient({
+            type: 'sessionResumption',
+            handle: newHandle,
+          });
+        }
+      }
+
       if (msg.goAway) {
+        console.warn(`[WS /ws/live] upstream goAway (${modelName}):`, msg.goAway);
         safeSendClient({ type: 'goAway', detail: msg.goAway });
         return;
       }
@@ -1104,19 +1133,32 @@ wss.on('connection', (clientWs) => {
       }
     });
 
-    upstreamWs.on('error', (err) => {
+    thisUpstream.on('error', (err) => {
+      if (upstreamWs !== thisUpstream) return;
       console.error(`[WS /ws/live] upstream error (${modelName}):`, err?.message || err);
     });
 
-    upstreamWs.on('close', (code, reasonBuf) => {
+    thisUpstream.on('close', (code, reasonBuf) => {
+      if (closed || upstreamWs !== thisUpstream) return;
       const reason = reasonBuf?.toString('utf8') || '';
-      if (closed) return;
+      console.warn(`[WS /ws/live] upstream closed (${modelName}, setupDone=${setupDone}, code=${code}): ${reason}`);
+
+      // If resuming with an expired/rejected handle failed before setup, transparently start
+      // a fresh session on the same model with conversationHistory injected into systemPrompt.
+      if (!setupDone && resumptionHandle && lastStartPayload) {
+        console.warn(`[WS /ws/live] resumption handle rejected (${code}), falling back to fresh session with history`);
+        safeSendClient({ type: 'resumptionReset' });
+        connectUpstream({ ...lastStartPayload, resumptionHandle: '' }, activeModelIndex, false);
+        return;
+      }
+
       // If initial setup failed on the primary model, transparently fall back once
       if (!setupDone && activeModelIndex + 1 < LIVE_MODELS.length && lastStartPayload) {
         console.warn(`[WS /ws/live] ${modelName} closed before setup (${code}: ${reason}), falling back to ${LIVE_MODELS[activeModelIndex + 1]}`);
-        connectUpstream(lastStartPayload, activeModelIndex + 1);
+        connectUpstream({ ...lastStartPayload, resumptionHandle: '' }, activeModelIndex + 1, false);
         return;
       }
+
       if (code !== 1000 && code !== 1005) {
         safeSendClient({
           type: 'closed',
@@ -1137,9 +1179,14 @@ wss.on('connection', (clientWs) => {
       return;
     }
 
+    if (msg.type === 'ping') {
+      safeSendClient({ type: 'pong', ts: msg.ts || Date.now() });
+      return;
+    }
+
     if (msg.type === 'start') {
       lastStartPayload = msg.context || {};
-      connectUpstream(lastStartPayload, 0);
+      connectUpstream(lastStartPayload, 0, true);
       return;
     }
 

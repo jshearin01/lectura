@@ -1,5 +1,18 @@
 import type { GroundingSource, SpoilerMode, TranscriptSentence, TutorStyle } from '../types';
 
+export type LiveStatus =
+  | 'idle'
+  | 'connecting'
+  | 'reconnecting'
+  | 'listening'
+  | 'speaking'
+  | 'error';
+
+export interface LiveHistoryMessage {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
 export interface LiveSessionContext {
   lectureTitle: string;
   speaker: string;
@@ -15,15 +28,19 @@ export interface LiveSessionContext {
     mimeType: string;
   } | null;
   priorThreadsSummary: string;
+  messages?: LiveHistoryMessage[];
+  resumptionHandle?: string | null;
   voiceName?: string;
   apiKey?: string;
 }
 
 export interface LiveEngineCallbacks {
-  onStatusChange: (status: 'idle' | 'connecting' | 'listening' | 'speaking' | 'error') => void;
+  onStatusChange: (status: LiveStatus) => void;
   onInputTranscript: (delta: string) => void;
   onOutputTranscript: (delta: string) => void;
   onGroundingSources?: (sources: GroundingSource[]) => void;
+  onSessionResumption?: (handle: string | null) => void;
+  onReconnecting?: () => void;
   onTurnComplete: () => void;
   onInterrupted: () => void;
   onLevelChange: (inputLevel: number, outputLevel: number) => void;
@@ -76,6 +93,14 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('pcm-capture-processor', PcmCaptureProcessor);
 `;
 
+// Rotate proactively before Cloud Run's 300s default WebSocket request timeout
+const SOFT_ROTATE_MS = 240_000;
+const HARD_ROTATE_MS = 278_000;
+const PING_INTERVAL_MS = 20_000;
+const PONG_TIMEOUT_MS = 12_000;
+const CONNECT_TIMEOUT_MS = 15_000;
+const RECONNECT_DELAYS_MS = [350, 900, 1800, 3200, 5000];
+
 function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let binary = '';
@@ -103,43 +128,93 @@ export class GeminiLiveVoiceEngine {
   private workletNode: AudioWorkletNode | null = null;
   private fallbackProcessor: ScriptProcessorNode | null = null;
   private workletUrl: string | null = null;
+  private micCaptureStarted = false;
   private playbackSources: Set<AudioBufferSourceNode> = new Set();
   private nextPlayTime = 0;
   private isMuted = false;
   private isRunning = false;
+  private isSocketReady = false;
   private callbacks: LiveEngineCallbacks;
+  private contextProvider: (() => LiveSessionContext) | null = null;
+  private resumptionHandle: string | null = null;
   private inputLevel = 0;
   private outputLevel = 0;
+
+  private wsConnectStartedAt = 0;
+  private wsReadyAt = 0;
+  private lastServerMsgAt = 0;
+  private lastModelActivityAt = 0;
+  private isModelResponding = false;
+  private rotationPending = false;
+  private pendingResumeOnUnmute = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: number | null = null;
+  private healthTimer: number | null = null;
+  private stableResetTimer: number | null = null;
+  private lastPingSentAt = 0;
+  private awaitingPong = false;
 
   constructor(callbacks: LiveEngineCallbacks) {
     this.callbacks = callbacks;
   }
 
   public setMuted(muted: boolean) {
+    const wasMuted = this.isMuted;
     this.isMuted = muted;
+
+    if (muted && !wasMuted && this.ws && this.ws.readyState === WebSocket.OPEN && this.isSocketReady) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'audioStreamEnd' }));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (
+      !muted &&
+      wasMuted &&
+      this.isRunning &&
+      (this.pendingResumeOnUnmute || !this.ws || this.ws.readyState !== WebSocket.OPEN)
+    ) {
+      this.pendingResumeOnUnmute = false;
+      this.reconnectAttempts = 0;
+      this.clearReconnectTimer();
+      this.openWebSocket(true);
+    }
   }
 
   public sendText(text: string) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && text.trim()) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSocketReady && text.trim()) {
       this.ws.send(JSON.stringify({ type: 'text', text: text.trim() }));
     }
   }
 
   public sendVideoFrame(data: string, mimeType = 'image/jpeg') {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && data) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSocketReady && data) {
       this.ws.send(JSON.stringify({ type: 'videoFrame', data, mimeType }));
     }
   }
 
-  public async start(context: LiveSessionContext): Promise<void> {
+  public async start(
+    contextOrProvider: LiveSessionContext | (() => LiveSessionContext)
+  ): Promise<void> {
     this.stop(false);
     this.isRunning = true;
+    this.reconnectAttempts = 0;
+    this.rotationPending = false;
+    this.pendingResumeOnUnmute = false;
+    this.contextProvider =
+      typeof contextOrProvider === 'function' ? contextOrProvider : () => contextOrProvider;
+    const initialCtx = this.contextProvider();
+    this.resumptionHandle = initialCtx.resumptionHandle || null;
     this.callbacks.onStatusChange('connecting');
 
     try {
       // Create/resume AudioContext directly inside the user tap/click gesture (essential for iOS Safari)
       const AudioCtxCtor =
-        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.audioCtx = new AudioCtxCtor();
       if (this.audioCtx.state === 'suspended') {
         await this.audioCtx.resume();
@@ -158,96 +233,8 @@ export class GeminiLiveVoiceEngine {
         },
       });
 
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${window.location.host}/ws/live`;
-      const ws = new WebSocket(wsUrl);
-      this.ws = ws;
-
-      ws.onopen = () => {
-        if (!this.isRunning) return;
-        ws.send(JSON.stringify({ type: 'start', context }));
-      };
-
-      ws.onmessage = async (event) => {
-        if (!this.isRunning) return;
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(String(event.data));
-        } catch {
-          return;
-        }
-
-        if (msg.type === 'ready') {
-          await this.startMicCapture();
-          this.callbacks.onStatusChange('listening');
-          return;
-        }
-
-        if (msg.type === 'audio' && typeof msg.data === 'string') {
-          this.enqueuePcm24k(msg.data);
-          this.callbacks.onStatusChange('speaking');
-          return;
-        }
-
-        if (msg.type === 'inputTranscript' && typeof msg.text === 'string') {
-          this.callbacks.onInputTranscript(msg.text);
-          return;
-        }
-
-        if (msg.type === 'outputTranscript' && typeof msg.text === 'string') {
-          this.callbacks.onOutputTranscript(msg.text);
-          return;
-        }
-
-        if (msg.type === 'groundingSources' && Array.isArray(msg.sources)) {
-          this.callbacks.onGroundingSources?.(msg.sources as GroundingSource[]);
-          return;
-        }
-
-        if (msg.type === 'interrupted') {
-          this.flushPlayback();
-          this.callbacks.onInterrupted();
-          this.callbacks.onStatusChange('listening');
-          return;
-        }
-
-        if (msg.type === 'turnComplete') {
-          this.callbacks.onTurnComplete();
-          if (this.playbackSources.size === 0) {
-            this.outputLevel = 0;
-            this.callbacks.onLevelChange(this.inputLevel, 0);
-            this.callbacks.onStatusChange('listening');
-          }
-          return;
-        }
-
-        if (msg.type === 'error') {
-          this.callbacks.onError(String(msg.message || 'Live voice session encountered an error.'));
-          this.stop(false);
-          return;
-        }
-
-        if (msg.type === 'closed') {
-          const reason = String(msg.reason || 'Live session closed.');
-          const wasRunning = this.isRunning;
-          this.stop(false);
-          if (wasRunning && msg.code !== 1000) {
-            this.callbacks.onClosed(reason);
-          }
-        }
-      };
-
-      ws.onerror = () => {
-        if (!this.isRunning) return;
-        this.callbacks.onError('Could not connect to Live Voice. Try Voice & Text mode.');
-        this.stop(false);
-      };
-
-      ws.onclose = () => {
-        if (this.isRunning) {
-          this.stop(false);
-        }
-      };
+      this.startHealthMonitor();
+      this.openWebSocket(false);
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -260,8 +247,309 @@ export class GeminiLiveVoiceEngine {
     }
   }
 
+  private openWebSocket(isReconnect: boolean): void {
+    if (!this.isRunning || !this.contextProvider) return;
+
+    this.detachCurrentSocket(true);
+    this.isSocketReady = false;
+    this.awaitingPong = false;
+    this.isModelResponding = false;
+    this.wsReadyAt = 0;
+    this.wsConnectStartedAt = Date.now();
+    this.lastServerMsgAt = Date.now();
+
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {});
+    }
+
+    this.callbacks.onStatusChange(isReconnect ? 'reconnecting' : 'connecting');
+
+    const latestCtx = this.contextProvider();
+    const startContext: LiveSessionContext = {
+      ...latestCtx,
+      resumptionHandle: this.resumptionHandle || latestCtx.resumptionHandle || null,
+    };
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/ws/live`;
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (!this.isRunning || this.ws !== ws) return;
+      this.lastServerMsgAt = Date.now();
+      ws.send(JSON.stringify({ type: 'start', context: startContext }));
+    };
+
+    ws.onmessage = async (event) => {
+      if (!this.isRunning || this.ws !== ws) return;
+      this.lastServerMsgAt = Date.now();
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'pong') {
+        this.awaitingPong = false;
+        return;
+      }
+
+      if (msg.type === 'sessionResumption' && typeof msg.handle === 'string' && msg.handle) {
+        this.resumptionHandle = msg.handle;
+        this.callbacks.onSessionResumption?.(msg.handle);
+        return;
+      }
+
+      if (msg.type === 'resumptionReset') {
+        this.resumptionHandle = null;
+        this.callbacks.onSessionResumption?.(null);
+        return;
+      }
+
+      if (msg.type === 'ready') {
+        this.isSocketReady = true;
+        this.wsReadyAt = Date.now();
+        this.rotationPending = false;
+        this.awaitingPong = false;
+
+        if (!this.micCaptureStarted) {
+          await this.startMicCapture();
+        }
+
+        // Only reset backoff counter once the connection proves stable for 5s
+        this.clearStableResetTimer();
+        this.stableResetTimer = window.setTimeout(() => {
+          if (this.isRunning && this.ws === ws && this.isSocketReady) {
+            this.reconnectAttempts = 0;
+          }
+        }, 5000);
+
+        this.callbacks.onStatusChange('listening');
+        return;
+      }
+
+      if (msg.type === 'goAway') {
+        this.rotationPending = true;
+        return;
+      }
+
+      if (msg.type === 'audio' && typeof msg.data === 'string') {
+        this.isModelResponding = true;
+        this.lastModelActivityAt = Date.now();
+        this.enqueuePcm24k(msg.data);
+        this.callbacks.onStatusChange('speaking');
+        return;
+      }
+
+      if (msg.type === 'inputTranscript' && typeof msg.text === 'string') {
+        this.callbacks.onInputTranscript(msg.text);
+        return;
+      }
+
+      if (msg.type === 'outputTranscript' && typeof msg.text === 'string') {
+        this.isModelResponding = true;
+        this.lastModelActivityAt = Date.now();
+        this.callbacks.onOutputTranscript(msg.text);
+        return;
+      }
+
+      if (msg.type === 'groundingSources' && Array.isArray(msg.sources)) {
+        this.callbacks.onGroundingSources?.(msg.sources as GroundingSource[]);
+        return;
+      }
+
+      if (msg.type === 'interrupted') {
+        this.isModelResponding = false;
+        this.flushPlayback();
+        this.callbacks.onInterrupted();
+        this.callbacks.onStatusChange('listening');
+        return;
+      }
+
+      if (msg.type === 'turnComplete') {
+        this.isModelResponding = false;
+        this.lastModelActivityAt = Date.now();
+        this.callbacks.onTurnComplete();
+        if (this.playbackSources.size === 0) {
+          this.outputLevel = 0;
+          this.callbacks.onLevelChange(this.inputLevel, 0);
+          this.callbacks.onStatusChange('listening');
+        }
+        return;
+      }
+
+      if (msg.type === 'error') {
+        const message = String(msg.message || 'Live voice session encountered an error.');
+        if (msg.needsApiKey) {
+          this.callbacks.onError(message);
+          this.stop(false);
+          return;
+        }
+        this.handleSocketDrop(ws, 1011, message);
+        return;
+      }
+
+      if (msg.type === 'closed') {
+        const code = typeof msg.code === 'number' ? msg.code : 1006;
+        const reason = String(msg.reason || 'Live session closed.');
+        this.handleSocketDrop(ws, code, reason);
+      }
+    };
+
+    ws.onerror = () => {
+      if (!this.isRunning || this.ws !== ws) return;
+      this.handleSocketDrop(ws, 1006, 'Connection interrupted.');
+    };
+
+    ws.onclose = (ev) => {
+      if (!this.isRunning || this.ws !== ws) return;
+      this.handleSocketDrop(ws, ev.code || 1006, ev.reason || 'Connection closed.');
+    };
+  }
+
+  private detachCurrentSocket(sendEnd = false): void {
+    const prev = this.ws;
+    this.ws = null;
+    this.isSocketReady = false;
+    this.clearStableResetTimer();
+    if (prev) {
+      try {
+        if (sendEnd && prev.readyState === WebSocket.OPEN) {
+          prev.send(JSON.stringify({ type: 'end' }));
+        }
+        if (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING) {
+          prev.close(1000, 'Reconnecting');
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private rotateConnection(): void {
+    if (!this.isRunning) return;
+    this.rotationPending = false;
+    this.callbacks.onReconnecting?.();
+    this.openWebSocket(true);
+  }
+
+  private handleSocketDrop(ws: WebSocket, code: number, reason: string): void {
+    if (!this.isRunning || this.ws !== ws) return;
+
+    this.detachCurrentSocket(false);
+    this.flushPlayback();
+    this.isModelResponding = false;
+
+    // If the user is muted and Gemini closed due to 120s client inactivity (1008),
+    // stay quietly paused until they unmute rather than spinning reconnect loops.
+    if (this.isMuted && (code === 1008 || /inactivity/i.test(reason))) {
+      this.pendingResumeOnUnmute = true;
+      this.callbacks.onReconnecting?.();
+      this.callbacks.onStatusChange('listening');
+      return;
+    }
+
+    this.callbacks.onReconnecting?.();
+
+    if (this.reconnectAttempts >= RECONNECT_DELAYS_MS.length) {
+      this.callbacks.onError(
+        'Live voice disconnected after multiple retries. Tap the mic to resume — your conversation is preserved.'
+      );
+      this.stop(false);
+      return;
+    }
+
+    const delayMs = RECONNECT_DELAYS_MS[this.reconnectAttempts] ?? 3000;
+    this.reconnectAttempts += 1;
+    this.callbacks.onStatusChange('reconnecting');
+
+    this.clearReconnectTimer();
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.isRunning) return;
+      this.openWebSocket(true);
+    }, delayMs);
+  }
+
+  private startHealthMonitor(): void {
+    this.clearHealthTimer();
+    this.healthTimer = window.setInterval(() => {
+      if (!this.isRunning) return;
+      const now = Date.now();
+      const ws = this.ws;
+
+      if (!ws) return;
+
+      if (ws.readyState === WebSocket.CONNECTING || !this.isSocketReady) {
+        if (this.wsConnectStartedAt > 0 && now - this.wsConnectStartedAt > CONNECT_TIMEOUT_MS) {
+          this.handleSocketDrop(ws, 1006, 'Connection timed out.');
+        }
+        return;
+      }
+
+      if (ws.readyState !== WebSocket.OPEN) return;
+
+      // Proactive seamless rotation before Cloud Run's 300s request timeout
+      const wsAge = this.wsReadyAt > 0 ? now - this.wsReadyAt : 0;
+      if (wsAge >= SOFT_ROTATE_MS) {
+        this.rotationPending = true;
+      }
+
+      if (this.rotationPending) {
+        const isQuietMoment =
+          !this.isModelResponding &&
+          this.playbackSources.size === 0 &&
+          now - this.lastModelActivityAt > 1200;
+        if (isQuietMoment || wsAge >= HARD_ROTATE_MS) {
+          this.rotateConnection();
+          return;
+        }
+      }
+
+      // Half-open / frozen socket heartbeat check
+      if (this.awaitingPong) {
+        if (now - this.lastPingSentAt > PONG_TIMEOUT_MS) {
+          this.handleSocketDrop(ws, 1006, 'Connection stalled.');
+        }
+      } else if (now - this.lastServerMsgAt > PING_INTERVAL_MS) {
+        try {
+          this.awaitingPong = true;
+          this.lastPingSentAt = now;
+          ws.send(JSON.stringify({ type: 'ping', ts: now }));
+        } catch {
+          this.handleSocketDrop(ws, 1006, 'Connection lost.');
+        }
+      }
+    }, 2000);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private clearHealthTimer(): void {
+    if (this.healthTimer !== null) {
+      window.clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+  }
+
+  private clearStableResetTimer(): void {
+    if (this.stableResetTimer !== null) {
+      window.clearTimeout(this.stableResetTimer);
+      this.stableResetTimer = null;
+    }
+  }
+
   private async startMicCapture(): Promise<void> {
-    if (!this.audioCtx || !this.micStream) return;
+    if (!this.audioCtx || !this.micStream || this.micCaptureStarted) return;
+    this.micCaptureStarted = true;
     const source = this.audioCtx.createMediaStreamSource(this.micStream);
 
     if (this.audioCtx.audioWorklet) {
@@ -270,11 +558,12 @@ export class GeminiLiveVoiceEngine {
       await this.audioCtx.audioWorklet.addModule(this.workletUrl);
       const node = new AudioWorkletNode(this.audioCtx, 'pcm-capture-processor');
       node.port.onmessage = (e) => {
-        if (!this.isRunning || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if (!this.isRunning) return;
         const { pcm, rms } = e.data as { pcm: ArrayBuffer; rms: number };
         this.inputLevel = this.isMuted ? 0 : Math.min(1, rms * 5.5);
         this.callbacks.onLevelChange(this.inputLevel, this.outputLevel);
         if (this.isMuted) return;
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSocketReady) return;
         this.ws.send(
           JSON.stringify({
             type: 'audio',
@@ -295,13 +584,14 @@ export class GeminiLiveVoiceEngine {
       const processor = this.audioCtx.createScriptProcessor(4096, 1, 1);
       const ratio = this.audioCtx.sampleRate / 16000;
       processor.onaudioprocess = (ev) => {
-        if (!this.isRunning || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if (!this.isRunning) return;
         const input = ev.inputBuffer.getChannelData(0);
         let sumSq = 0;
         for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
         this.inputLevel = this.isMuted ? 0 : Math.min(1, Math.sqrt(sumSq / input.length) * 5.5);
         this.callbacks.onLevelChange(this.inputLevel, this.outputLevel);
         if (this.isMuted) return;
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSocketReady) return;
 
         const outLen = Math.floor(input.length / ratio);
         const pcm = new Int16Array(outLen);
@@ -359,7 +649,7 @@ export class GeminiLiveVoiceEngine {
     this.playbackSources.add(src);
     src.onended = () => {
       this.playbackSources.delete(src);
-      if (this.playbackSources.size === 0 && this.isRunning) {
+      if (this.playbackSources.size === 0 && this.isRunning && this.isSocketReady) {
         this.outputLevel = 0;
         this.callbacks.onLevelChange(this.inputLevel, 0);
         this.callbacks.onStatusChange('listening');
@@ -384,19 +674,16 @@ export class GeminiLiveVoiceEngine {
 
   public stop(notifyIdle = true): void {
     this.isRunning = false;
+    this.isSocketReady = false;
+    this.micCaptureStarted = false;
+    this.rotationPending = false;
+    this.pendingResumeOnUnmute = false;
+    this.isModelResponding = false;
+    this.clearReconnectTimer();
+    this.clearHealthTimer();
+    this.clearStableResetTimer();
     this.flushPlayback();
-
-    if (this.ws) {
-      try {
-        if (this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ type: 'end' }));
-        }
-        this.ws.close(1000, 'Stopped');
-      } catch {
-        // ignore
-      }
-      this.ws = null;
-    }
+    this.detachCurrentSocket(true);
 
     if (this.workletNode) {
       try {

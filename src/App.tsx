@@ -544,7 +544,23 @@ export default function App() {
     return lectureThreads.find((t) => t.id === activeThreadId) || null;
   }, [activeThreadId, lectureThreads]);
 
-  const activeMessages = activeSavedThread ? activeSavedThread.messages : draftMessages;
+  const activeMessages =
+    activeSavedThread && activeSavedThread.messages.length >= draftMessages.length
+      ? activeSavedThread.messages
+      : draftMessages;
+
+  // Keep synchronous refs so long-lived Live Voice callbacks never suffer stale closures
+  const latestThreadStateRef = useRef({
+    activeLecture,
+    activeThreadId,
+    activeSavedThread,
+    activeMessages,
+    draftAnchor,
+    currentTimeSec,
+    currentSentenceIndex: 0,
+    spoilerMode,
+    tutorStyle,
+  });
 
   const currentSentenceIndex = useMemo(() => {
     if (!activeLecture) return 0;
@@ -922,27 +938,53 @@ export default function App() {
     showToast('Signed out.');
   };
 
-  const handleAppendMessages = async (newMsgs: QaMessage[], mode: InteractionMode) => {
-    if (!activeLecture) return;
-    const combined = [...activeMessages, ...newMsgs];
+  latestThreadStateRef.current = {
+    activeLecture,
+    activeThreadId,
+    activeSavedThread,
+    activeMessages,
+    draftAnchor,
+    currentTimeSec,
+    currentSentenceIndex,
+    spoilerMode,
+    tutorStyle,
+  };
+
+  const handleAppendMessages = useCallback(async (newMsgs: QaMessage[], mode: InteractionMode) => {
+    const snap = latestThreadStateRef.current;
+    if (!snap.activeLecture || newMsgs.length === 0) return;
+
+    const combined = [...snap.activeMessages, ...newMsgs];
     const currentUser = auth?.currentUser;
 
+    // Update ref synchronously so back-to-back calls before the next render append sequentially
+    latestThreadStateRef.current = {
+      ...snap,
+      activeMessages: combined,
+    };
+
     if (currentUser) {
-      const isNew = !activeSavedThread;
-      const threadId = activeSavedThread?.id || `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const anchorTime = activeSavedThread
-        ? activeSavedThread.anchorTimeSec
-        : draftAnchor?.timeSec ?? currentTimeSec;
-      const anchorIdx = activeSavedThread
-        ? activeSavedThread.anchorSentenceIndex
-        : draftAnchor?.sentenceIndex ?? currentSentenceIndex;
-      const anchorText = activeSavedThread
-        ? activeSavedThread.anchorSentenceText
-        : draftAnchor?.text || activeLecture.sentences[anchorIdx]?.text || '';
+      const existingId = snap.activeSavedThread?.id || snap.activeThreadId;
+      const isNew = !existingId;
+      const threadId = existingId || `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const anchorTime = snap.activeSavedThread
+        ? snap.activeSavedThread.anchorTimeSec
+        : snap.draftAnchor?.timeSec ?? snap.currentTimeSec;
+      const anchorIdx = snap.activeSavedThread
+        ? snap.activeSavedThread.anchorSentenceIndex
+        : snap.draftAnchor?.sentenceIndex ?? snap.currentSentenceIndex;
+      const anchorText = snap.activeSavedThread
+        ? snap.activeSavedThread.anchorSentenceText
+        : snap.draftAnchor?.text || snap.activeLecture.sentences[anchorIdx]?.text || '';
       const firstUserMsg = combined.find((m) => m.role === 'user');
       const title =
-        activeSavedThread?.title ||
+        snap.activeSavedThread?.title ||
         (firstUserMsg?.text || 'Voice Question').slice(0, 120);
+
+      latestThreadStateRef.current = {
+        ...latestThreadStateRef.current,
+        activeThreadId: threadId,
+      };
 
       setActiveThreadId(threadId);
       setDraftMessages(combined);
@@ -951,13 +993,13 @@ export default function App() {
         currentUser.uid,
         {
           id: threadId,
-          lectureId: activeLecture.id,
+          lectureId: snap.activeLecture.id,
           anchorTimeSec: anchorTime,
           anchorSentenceIndex: anchorIdx,
           anchorSentenceText: anchorText,
           title,
-          spoilerMode,
-          tutorStyle,
+          spoilerMode: snap.spoilerMode,
+          tutorStyle: snap.tutorStyle,
           interactionMode: mode,
           messages: combined,
         },
@@ -965,15 +1007,20 @@ export default function App() {
       );
     } else {
       setDraftMessages(combined);
-      if (!draftAnchor) {
-        setDraftAnchor({
-          timeSec: currentTimeSec,
-          sentenceIndex: currentSentenceIndex,
-          text: activeLecture.sentences[currentSentenceIndex]?.text || '',
-        });
+      if (!snap.draftAnchor) {
+        const nextAnchor = {
+          timeSec: snap.currentTimeSec,
+          sentenceIndex: snap.currentSentenceIndex,
+          text: snap.activeLecture.sentences[snap.currentSentenceIndex]?.text || '',
+        };
+        latestThreadStateRef.current = {
+          ...latestThreadStateRef.current,
+          draftAnchor: nextAnchor,
+        };
+        setDraftAnchor(nextAnchor);
       }
     }
-  };
+  }, []);
 
   const handleSaveCurrentThread = async () => {
     if (!activeLecture || draftMessages.length === 0) return;
