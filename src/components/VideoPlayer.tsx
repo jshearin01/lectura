@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -16,6 +16,14 @@ import {
 import type { QaThreadRecord } from '../types';
 import { formatTime } from '../lib/transcriptParser';
 
+const FS_SPEED_KEYS = [
+  { key: '1', rate: 1 },
+  { key: '2', rate: 1.25 },
+  { key: '3', rate: 1.5 },
+  { key: '4', rate: 1.75 },
+  { key: '5', rate: 2 },
+];
+
 interface VideoPlayerProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   src: string;
@@ -31,11 +39,13 @@ interface VideoPlayerProps {
   activeThreadId: string | null;
   isLiveActive: boolean;
   transcriptCollapsed: boolean;
+  osdFeedback?: { label: string; nonce: number } | null;
   onToggleTranscriptCollapsed: () => void;
   onTogglePlay: () => void;
   onSeek: (timeSec: number) => void;
   onSkip: (deltaSec: number) => void;
   onCycleRate: () => void;
+  onSetRate: (rate: number) => void;
   onPauseAndAsk: () => void;
   onSelectThreadPin: (thread: QaThreadRecord) => void;
   onLoadedMetadata: (e: React.SyntheticEvent<HTMLVideoElement>) => void;
@@ -61,11 +71,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   activeThreadId,
   isLiveActive,
   transcriptCollapsed,
+  osdFeedback,
   onToggleTranscriptCollapsed,
   onTogglePlay,
   onSeek,
   onSkip,
   onCycleRate,
+  onSetRate,
   onPauseAndAsk,
   onSelectThreadPin,
   onLoadedMetadata,
@@ -76,11 +88,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onSeeked,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const draggingRef = useRef(false);
+  const draggingTrackRef = useRef<HTMLDivElement | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+  const osdTimerRef = useRef<number | null>(null);
+
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPipActive, setIsPipActive] = useState(false);
+  const [showFsHud, setShowFsHud] = useState(true);
+  const [visibleOsd, setVisibleOsd] = useState<string | null>(null);
 
   const safeDuration = Math.max(1, durationSec || 1);
   const pct = Math.max(0, Math.min(100, (currentTimeSec / safeDuration) * 100));
@@ -90,13 +106,73 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     'pictureInPictureEnabled' in document &&
     Boolean(document.pictureInPictureEnabled);
 
+  const pokeFsHud = useCallback(() => {
+    setShowFsHud(true);
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
+    }
+    if (isFullscreen && isPlaying && !draggingTrackRef.current) {
+      hudTimerRef.current = window.setTimeout(() => {
+        setShowFsHud(false);
+      }, 2800);
+    }
+  }, [isFullscreen, isPlaying]);
+
   useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const fs = Boolean(document.fullscreenElement);
+      setIsFullscreen(fs);
+      setShowFsHud(true);
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
+
+  useEffect(() => {
+    if (!isFullscreen) {
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+      setShowFsHud(true);
+      return;
+    }
+    if (!isPlaying) {
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+      setShowFsHud(true);
+    } else {
+      pokeFsHud();
+    }
+    return () => {
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+      }
+    };
+  }, [isFullscreen, isPlaying, pokeFsHud]);
+
+  // Flash transient OSD pill on keyboard seek/speed shortcuts and wake fullscreen HUD
+  useEffect(() => {
+    if (!osdFeedback?.label) return;
+    setVisibleOsd(osdFeedback.label);
+    if (isFullscreen) {
+      pokeFsHud();
+    }
+    if (osdTimerRef.current !== null) {
+      window.clearTimeout(osdTimerRef.current);
+    }
+    osdTimerRef.current = window.setTimeout(() => {
+      setVisibleOsd(null);
+    }, 950);
+    return () => {
+      if (osdTimerRef.current !== null) {
+        window.clearTimeout(osdTimerRef.current);
+      }
+    };
+  }, [osdFeedback?.nonce]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -150,36 +226,71 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
-  const seekFromClientX = (clientX: number) => {
-    const el = trackRef.current;
+  const seekFromClientX = (el: HTMLDivElement | null, clientX: number) => {
     if (!el || !hasMedia) return;
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     onSeek(ratio * safeDuration);
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleTimelinePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!hasMedia) return;
     if ((e.target as HTMLElement).closest('button')) return;
-    draggingRef.current = true;
+    e.stopPropagation();
+    draggingTrackRef.current = e.currentTarget;
     e.currentTarget.setPointerCapture(e.pointerId);
-    seekFromClientX(e.clientX);
+    if (isFullscreen) {
+      setShowFsHud(true);
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+    }
+    seekFromClientX(e.currentTarget, e.clientX);
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current) return;
-    seekFromClientX(e.clientX);
+  const handleTimelinePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingTrackRef.current) return;
+    e.stopPropagation();
+    seekFromClientX(draggingTrackRef.current, e.clientX);
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current) return;
-    draggingRef.current = false;
+  const handleTimelinePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingTrackRef.current) return;
+    e.stopPropagation();
+    draggingTrackRef.current = null;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // ignore
     }
+    if (isFullscreen) {
+      pokeFsHud();
+    }
   };
+
+  const renderTimelinePins = (exitFullscreenOnSelect: boolean) =>
+    threads.map((thread) => {
+      const leftPct = Math.max(1, Math.min(99, (thread.anchorTimeSec / safeDuration) * 100));
+      return (
+        <button
+          key={thread.id}
+          type="button"
+          className={`timeline-pin ${activeThreadId === thread.id ? 'active' : ''}`}
+          style={{ left: `${leftPct}%` }}
+          title={`Q&A at ${formatTime(thread.anchorTimeSec)} (Sentence #${thread.anchorSentenceIndex + 1}): ${thread.title}`}
+          aria-label={`Jump to Q&A marker at ${formatTime(thread.anchorTimeSec)}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (exitFullscreenOnSelect && document.fullscreenElement) {
+              void document.exitFullscreen().catch(() => {});
+            }
+            onSelectThreadPin(thread);
+          }}
+        />
+      );
+    });
 
   return (
     <section
@@ -189,7 +300,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* Video Cinema Stage (visible on both desktop and mobile) */}
       <div
         ref={stageRef}
-        className={`video-stage ${transcriptCollapsed ? 'expanded' : ''} ${!hasMedia ? 'no-media' : ''}`}
+        className={`video-stage ${transcriptCollapsed ? 'expanded' : ''} ${!hasMedia ? 'no-media' : ''} ${
+          isFullscreen && !showFsHud ? 'fs-hud-hidden' : ''
+        }`}
+        onMouseMove={() => {
+          if (isFullscreen) pokeFsHud();
+        }}
+        onPointerDown={() => {
+          if (isFullscreen) pokeFsHud();
+        }}
       >
         <video
           ref={videoRef}
@@ -217,24 +336,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </div>
         )}
 
-        {/* Quick corner tools on the video surface (great for mobile + fullscreen) */}
-        {hasMedia && (
+        {/* Transient OSD feedback pill for keyboard shortcuts (←/→ 10s, 1-5 speed) */}
+        {visibleOsd && (
+          <div className="video-osd-pill" aria-live="polite">
+            {visibleOsd}
+          </div>
+        )}
+
+        {/* Quick corner tools when NOT in fullscreen (in fullscreen, full HUD bar takes over) */}
+        {hasMedia && !isFullscreen && (
           <div className="video-stage-corner-actions">
-            {isFullscreen && (
-              <button
-                type="button"
-                className="video-overlay-cta"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void document.exitFullscreen().catch(() => {});
-                  onPauseAndAsk();
-                }}
-                title="Pause video and ask AI tutor (Shortcut: I)"
-              >
-                <Mic size={14} />
-                <span>Pause &amp; Ask AI</span>
-              </button>
-            )}
             {supportsPip && (
               <button
                 type="button"
@@ -256,18 +367,150 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 e.stopPropagation();
                 void toggleFullscreen();
               }}
-              aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-              title={isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
+              aria-label="Fullscreen"
+              title="Fullscreen (F)"
             >
-              {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+              <Maximize2 size={15} />
             </button>
           </div>
         )}
 
         {/* Optional subtle live subtitle strip when transcript is collapsed or in fullscreen */}
         {hasMedia && (transcriptCollapsed || isFullscreen) && currentSentenceText && (
-          <div className="video-caption-bar" aria-live="polite">
+          <div
+            className={`video-caption-bar ${isFullscreen && showFsHud ? 'above-fs-hud' : ''}`}
+            aria-live="polite"
+          >
             <span>{currentSentenceText}</span>
+          </div>
+        )}
+
+        {/* Fullscreen Bottom HUD with Scrubbable Timeline, Q&A Pins, Speed 1-5, and Pause & Ask */}
+        {hasMedia && isFullscreen && (
+          <div
+            className={`video-fs-hud ${showFsHud ? 'visible' : 'hidden'}`}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="timeline-wrap fs-timeline-wrap"
+              onPointerDown={handleTimelinePointerDown}
+              onPointerMove={handleTimelinePointerMove}
+              onPointerUp={handleTimelinePointerUp}
+              role="slider"
+              aria-label="Fullscreen video playback timeline"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(safeDuration)}
+              aria-valuenow={Math.round(currentTimeSec)}
+            >
+              <div className="timeline-track fs-timeline-track">
+                <div className="timeline-fill" style={{ width: `${pct}%` }} />
+                <div className="timeline-thumb" style={{ left: `${pct}%` }} />
+                {renderTimelinePins(true)}
+              </div>
+            </div>
+
+            <div className="video-fs-controls-row">
+              <div className="video-fs-left">
+                <button
+                  type="button"
+                  className="fs-icon-btn fs-play-btn"
+                  onClick={onTogglePlay}
+                  aria-label={isPlaying ? 'Pause video' : 'Play video'}
+                  title="Play / Pause (Space)"
+                >
+                  {isPlaying ? <Pause size={18} /> : <Play size={18} style={{ marginLeft: 2 }} />}
+                </button>
+
+                <button
+                  type="button"
+                  className="fs-icon-btn"
+                  onClick={() => onSkip(-10)}
+                  aria-label="Rewind 10 seconds"
+                  title="Rewind 10s (Left Arrow)"
+                >
+                  <RotateCcw size={16} />
+                </button>
+
+                <button
+                  type="button"
+                  className="fs-icon-btn"
+                  onClick={() => onSkip(10)}
+                  aria-label="Forward 10 seconds"
+                  title="Forward 10s (Right Arrow)"
+                >
+                  <RotateCw size={16} />
+                </button>
+
+                <button
+                  type="button"
+                  className="fs-icon-btn"
+                  onClick={toggleMute}
+                  aria-label={isMuted ? 'Unmute video' : 'Mute video'}
+                  title={isMuted ? 'Unmute' : 'Mute'}
+                >
+                  {isMuted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                </button>
+
+                <span className="fs-time-readout">
+                  <strong>{formatTime(currentTimeSec)}</strong> / {formatTime(durationSec)}
+                  <span className="fs-sentence-pill">
+                    S#{totalSentences > 0 ? currentSentenceIndex + 1 : 0}/{totalSentences}
+                  </span>
+                </span>
+              </div>
+
+              <div className="video-fs-right">
+                <div className="fs-speed-group" role="group" aria-label="Playback speed (keys 1 to 5)">
+                  {FS_SPEED_KEYS.map(({ key, rate }) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`fs-speed-chip ${playbackRate === rate ? 'active' : ''}`}
+                      onClick={() => onSetRate(rate)}
+                      title={`Set speed to ${rate}x (Key: ${key})`}
+                    >
+                      {rate}x
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  className="video-overlay-cta"
+                  onClick={() => {
+                    void document.exitFullscreen().catch(() => {});
+                    onPauseAndAsk();
+                  }}
+                  title="Pause video and ask AI tutor (Shortcut: I)"
+                >
+                  <Mic size={14} />
+                  <span>Pause &amp; Ask AI</span>
+                </button>
+
+                {supportsPip && (
+                  <button
+                    type="button"
+                    className={`fs-icon-btn ${isPipActive ? 'active' : ''}`}
+                    onClick={() => void togglePip()}
+                    aria-label="Toggle Picture-in-Picture"
+                    title="Picture-in-Picture"
+                  >
+                    <PictureInPicture2 size={15} />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="fs-icon-btn"
+                  onClick={() => void toggleFullscreen()}
+                  aria-label="Exit fullscreen"
+                  title="Exit fullscreen (F / Esc)"
+                >
+                  <Minimize2 size={16} />
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -295,7 +538,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onClick={() => onSkip(-10)}
               disabled={!hasMedia}
               aria-label="Rewind 10 seconds"
-              title="Rewind 10s"
+              title="Rewind 10s (Left Arrow)"
             >
               <RotateCcw size={17} />
             </button>
@@ -307,7 +550,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onClick={() => onSkip(10)}
               disabled={!hasMedia}
               aria-label="Forward 10 seconds"
-              title="Forward 10s"
+              title="Forward 10s (Right Arrow)"
             >
               <RotateCw size={17} />
             </button>
@@ -352,11 +595,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
 
         <div
-          ref={trackRef}
           className="timeline-wrap"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
+          onPointerDown={handleTimelinePointerDown}
+          onPointerMove={handleTimelinePointerMove}
+          onPointerUp={handleTimelinePointerUp}
           role="slider"
           aria-label="Video playback timeline"
           aria-valuemin={0}
@@ -366,24 +608,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <div className="timeline-track">
             <div className="timeline-fill" style={{ width: `${pct}%` }} />
             <div className="timeline-thumb" style={{ left: `${pct}%` }} />
-
-            {threads.map((thread) => {
-              const leftPct = Math.max(1, Math.min(99, (thread.anchorTimeSec / safeDuration) * 100));
-              return (
-                <button
-                  key={thread.id}
-                  type="button"
-                  className={`timeline-pin ${activeThreadId === thread.id ? 'active' : ''}`}
-                  style={{ left: `${leftPct}%` }}
-                  title={`Q&A at ${formatTime(thread.anchorTimeSec)} (Sentence #${thread.anchorSentenceIndex + 1}): ${thread.title}`}
-                  aria-label={`Jump to Q&A marker at ${formatTime(thread.anchorTimeSec)}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectThreadPin(thread);
-                  }}
-                />
-              );
-            })}
+            {renderTimelinePins(false)}
           </div>
         </div>
 
@@ -395,7 +620,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <span className="hide-mobile" style={{ color: 'var(--text-dim)' }}>
-              Space play · I ask · F fullscreen
+              Space play · ←/→ 10s · I ask · F fullscreen (1–5 speed)
             </span>
             <button
               id="btn-toggle-transcript-collapse"

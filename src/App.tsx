@@ -775,22 +775,61 @@ export default function App() {
     ]
   );
 
+  const [videoOsd, setVideoOsd] = useState<{ label: string; nonce: number } | null>(null);
+
+  const flashVideoOsd = useCallback((label: string) => {
+    setVideoOsd((prev) => ({ label, nonce: (prev?.nonce || 0) + 1 }));
+  }, []);
+
+  const handleSetPlaybackRate = useCallback(
+    (rate: number) => {
+      setPlaybackRate(rate);
+      flashVideoOsd(`Speed: ${rate}x`);
+    },
+    [flashVideoOsd]
+  );
+
   // Desktop keyboard shortcuts
   useEffect(() => {
+    const FULLSCREEN_SPEED_MAP: Record<string, number> = {
+      '0': 0.75,
+      '1': 1,
+      '2': 1.25,
+      '3': 1.5,
+      '4': 1.75,
+      '5': 2,
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
       ) {
         return;
       }
-      if (isLibraryOpen || isUploadOpen) return;
+      if (isLibraryOpen || isUploadOpen || isApiKeyOpen || Boolean(exportLectureTarget)) return;
+
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        skipBy(-10);
+        if (isActiveVideo) flashVideoOsd('« 10s');
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        skipBy(10);
+        if (isActiveVideo) flashVideoOsd('10s »');
       } else if (e.key.toLowerCase() === 'i') {
         e.preventDefault();
+        if (document.fullscreenElement) {
+          void document.exitFullscreen().catch(() => {});
+        }
         handlePauseAndAsk();
       } else if (e.key.toLowerCase() === 'f' && isActiveVideo && videoRef.current) {
         e.preventDefault();
@@ -800,11 +839,25 @@ export default function App() {
           const stage = videoRef.current.closest('.video-stage') as HTMLElement | null;
           void (stage || videoRef.current).requestFullscreen?.().catch(() => {});
         }
+      } else if (document.fullscreenElement && e.key in FULLSCREEN_SPEED_MAP) {
+        e.preventDefault();
+        handleSetPlaybackRate(FULLSCREEN_SPEED_MAP[e.key]);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlay, handlePauseAndAsk, isLibraryOpen, isUploadOpen, isActiveVideo]);
+  }, [
+    togglePlay,
+    skipBy,
+    handlePauseAndAsk,
+    handleSetPlaybackRate,
+    flashVideoOsd,
+    isLibraryOpen,
+    isUploadOpen,
+    isApiKeyOpen,
+    exportLectureTarget,
+    isActiveVideo,
+  ]);
 
   const handleSignIn = useCallback(async (): Promise<User | null> => {
     if (isEmbeddedIframe()) {
@@ -1493,11 +1546,13 @@ export default function App() {
                   activeThreadId={activeThreadId}
                   isLiveActive={isLiveActive}
                   transcriptCollapsed={transcriptCollapsed}
+                  osdFeedback={videoOsd}
                   onToggleTranscriptCollapsed={() => setTranscriptCollapsed((v) => !v)}
                   onTogglePlay={togglePlay}
                   onSeek={seekTo}
                   onSkip={skipBy}
                   onCycleRate={cycleRate}
+                  onSetRate={handleSetPlaybackRate}
                   onPauseAndAsk={() => handlePauseAndAsk()}
                   onSelectThreadPin={handleSelectThread}
                   onLoadedMetadata={handleMediaLoadedMetadata}

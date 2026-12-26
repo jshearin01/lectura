@@ -101,7 +101,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             onClick={() => onSkip(-10)}
             disabled={!hasAudio}
             aria-label="Rewind 10 seconds"
-            title="Rewind 10s"
+            title="Rewind 10s (Left Arrow)"
           >
             <RotateCcw size={17} />
           </button>
@@ -113,7 +113,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             onClick={() => onSkip(10)}
             disabled={!hasAudio}
             aria-label="Forward 10 seconds"
-            title="Forward 10s"
+            title="Forward 10s (Right Arrow)"
           >
             <RotateCw size={17} />
           </button>
@@ -188,7 +188,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         <span>
           {threads.length > 0
             ? `${threads.length} Q&A ${threads.length === 1 ? 'marker' : 'markers'} on timeline`
-            : 'Space to play · I to interrupt'}
+            : 'Space play · ←/→ 10s · I to interrupt'}
         </span>
       </div>
     </section>
