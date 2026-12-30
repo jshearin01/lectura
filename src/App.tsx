@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { BookOpen, Film, Play, Share2, Sparkles, Upload, X } from 'lucide-react';
 import type {
+  AiSettings,
   InteractionMode,
   LectureRecord,
   ParsedPodcastFeed,
@@ -13,12 +14,12 @@ import type {
   TutorStyle,
 } from './types';
 import {
-  auth,
   createLectureDoc,
   createPodcastFeedDoc,
   deleteLectureDoc,
   deletePodcastFeedDoc,
   deleteQaThreadDoc,
+  getFirebaseAuth,
   getStandaloneAuthUrl,
   isEmbeddedIframe,
   isFirebaseConfigured,
@@ -34,6 +35,11 @@ import {
 } from './lib/firebase';
 import { deleteAudioBlob, getAudioBlob, listCachedAudioIds, saveAudioBlob } from './lib/audioCache';
 import { loadDemoLecture } from './lib/demoLecture';
+import {
+  hasSavedAiSettings,
+  loadAiSettings,
+  saveAiSettings,
+} from './lib/localLlmClient';
 import {
   ATTACH_MEDIA_ACCEPT,
   captureVideoFrame,
@@ -71,6 +77,7 @@ interface BeforeInstallPromptEvent extends Event {
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 const CLIENT_KEY_STORAGE = 'lectura_gemini_api_key';
 const LOCAL_LECTURES_STORAGE = 'lectura_local_lectures_v1';
+const LOCAL_THREADS_STORAGE = 'lectura_local_threads_v1';
 
 function loadLocalLectures(): LectureRecord[] {
   try {
@@ -91,14 +98,38 @@ function saveLocalLectures(items: LectureRecord[]): void {
   }
 }
 
+function loadLocalThreads(): QaThreadRecord[] {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_THREADS_STORAGE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as QaThreadRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalThreads(items: QaThreadRecord[]): void {
+  try {
+    window.localStorage.setItem(LOCAL_THREADS_STORAGE, JSON.stringify(items.slice(0, 150)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export default function App() {
   const initialSaved = useMemo(() => loadPersistedPlayback(), []);
 
+  const [aiSettings, setAiSettings] = useState<AiSettings>(() => loadAiSettings());
+  const isOfflineMode = aiSettings.provider === 'local';
+  const useLocalLibrary = isOfflineMode || !isFirebaseConfigured;
+
   const [user, setUser] = useState<User | null>(null);
-  const [authResolved, setAuthResolved] = useState(!isFirebaseConfigured);
-  const [lecturesHydrated, setLecturesHydrated] = useState(!isFirebaseConfigured);
+  const [authResolved, setAuthResolved] = useState(useLocalLibrary);
+  const [lecturesHydrated, setLecturesHydrated] = useState(useLocalLibrary);
   const [authBanner, setAuthBanner] = useState<{ message: string; showStandaloneLink?: boolean } | null>(null);
   const [serverAiConfigured, setServerAiConfigured] = useState<boolean>(true);
+  const [localLlmProxyAvailable, setLocalLlmProxyAvailable] = useState<boolean>(false);
   const [clientApiKey, setClientApiKey] = useState<string>(() => {
     try {
       return window.localStorage.getItem(CLIENT_KEY_STORAGE) || '';
@@ -109,16 +140,16 @@ export default function App() {
   const [isApiKeyOpen, setIsApiKeyOpen] = useState(false);
   const [demoLecture, setDemoLecture] = useState<LectureRecord | null>(null);
   const [syncedLectures, setSyncedLectures] = useState<LectureRecord[]>([]);
-  const [localLectures, setLocalLectures] = useState<LectureRecord[]>(() =>
-    isFirebaseConfigured ? [] : loadLocalLectures()
-  );
+  const [localLectures, setLocalLectures] = useState<LectureRecord[]>(() => loadLocalLectures());
   const [userThreads, setUserThreads] = useState<QaThreadRecord[]>([]);
+  const [localThreads, setLocalThreads] = useState<QaThreadRecord[]>(() => loadLocalThreads());
   const [userPodcastFeeds, setUserPodcastFeeds] = useState<PodcastFeedRecord[]>([]);
   const [localPodcastFeeds, setLocalPodcastFeeds] = useState<PodcastFeedRecord[]>(() => loadLocalPodcastFeeds());
   const [activeLectureId, setActiveLectureId] = useState<string>(initialSaved.lectureId);
   const [cachedAudioIds, setCachedAudioIds] = useState<Set<string>>(new Set());
 
-  const userLectures = isFirebaseConfigured ? syncedLectures : localLectures;
+  const userLectures = useLocalLibrary ? localLectures : syncedLectures;
+  const allThreads = useLocalLibrary ? localThreads : userThreads;
 
   // Media playback state (supports both <audio> and <video>)
   const appShellRef = useRef<HTMLDivElement | null>(null);
@@ -280,7 +311,7 @@ export default function App() {
     }
   }, []);
 
-  // Check whether backend already has a server-mounted Gemini secret
+  // Check backend capabilities (Gemini server key + optional local LLM proxy defaults)
   useEffect(() => {
     void fetch('/api/health')
       .then((r) => r.json())
@@ -288,9 +319,69 @@ export default function App() {
         if (typeof data?.serverAiConfigured === 'boolean') {
           setServerAiConfigured(data.serverAiConfigured);
         }
+        if (typeof data?.localLlmProxyAvailable === 'boolean') {
+          setLocalLlmProxyAvailable(data.localLlmProxyAvailable);
+        }
+        const defaults = data?.localLlmDefaults;
+        if (defaults && typeof defaults === 'object') {
+          const explicitSaved = hasSavedAiSettings();
+          setAiSettings((prev) => {
+            const mergedLocal = {
+              ...prev.local,
+              baseUrl:
+                !explicitSaved && typeof defaults.baseUrl === 'string' && defaults.baseUrl.trim()
+                  ? defaults.baseUrl.trim()
+                  : prev.local.baseUrl,
+              model:
+                !prev.local.model && typeof defaults.model === 'string' && defaults.model.trim()
+                  ? defaults.model.trim()
+                  : prev.local.model,
+              sttBaseUrl:
+                !prev.local.sttBaseUrl &&
+                typeof defaults.sttBaseUrl === 'string' &&
+                defaults.sttBaseUrl.trim()
+                  ? defaults.sttBaseUrl.trim()
+                  : prev.local.sttBaseUrl,
+              sttModel:
+                !prev.local.sttModel &&
+                typeof defaults.sttModel === 'string' &&
+                defaults.sttModel.trim()
+                  ? defaults.sttModel.trim()
+                  : prev.local.sttModel,
+            };
+            const nextProvider =
+              !explicitSaved && data?.defaultOfflineMode === true ? 'local' : prev.provider;
+            return {
+              provider: nextProvider,
+              local: mergedLocal,
+            };
+          });
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        setLocalLlmProxyAvailable(false);
+      });
   }, []);
+
+  const handleSaveAiSettings = useCallback(
+    (next: AiSettings) => {
+      const prevProvider = aiSettings.provider;
+      setAiSettings(next);
+      saveAiSettings(next);
+      if (next.provider === 'local') {
+        setAuthBanner(null);
+        setIsLiveActive(false);
+        showToast(
+          prevProvider !== 'local'
+            ? `100% Offline Local LLM enabled (${next.local.model || 'text-only'}).`
+            : `Offline Local LLM settings saved (${next.local.model || 'local'}).`
+        );
+      } else if (prevProvider === 'local') {
+        showToast('Switched back to Cloud AI (Gemini).');
+      }
+    },
+    [aiSettings.provider, showToast]
+  );
 
   const handleSaveClientKey = (key: string) => {
     setClientApiKey(key);
@@ -313,8 +404,10 @@ export default function App() {
   };
 
   useEffect(() => {
-    normalizeLocalhostForAuth();
-  }, []);
+    if (!isOfflineMode && isFirebaseConfigured) {
+      normalizeLocalhostForAuth();
+    }
+  }, [isOfflineMode]);
 
   useEffect(() => {
     const onBeforeInstall = (e: Event) => {
@@ -347,9 +440,17 @@ export default function App() {
     void listCachedAudioIds().then(setCachedAudioIds);
   }, [showToast]);
 
-  // Auth state + strictly auth-gated Firestore realtime listeners
+  // Auth state + strictly auth-gated Firestore realtime listeners (skipped completely in 100% Offline mode)
   useEffect(() => {
-    if (!isFirebaseConfigured || !auth) {
+    if (isOfflineMode || !isFirebaseConfigured) {
+      setUser(null);
+      setAuthResolved(true);
+      setLecturesHydrated(true);
+      return;
+    }
+
+    const activeAuth = getFirebaseAuth();
+    if (!activeAuth) {
       setAuthResolved(true);
       setLecturesHydrated(true);
       return;
@@ -359,7 +460,7 @@ export default function App() {
     let unsubThreads: (() => void) | null = null;
     let unsubPodcasts: (() => void) | null = null;
 
-    const unsubAuth = onAuthStateChanged(auth, (u) => {
+    const unsubAuth = onAuthStateChanged(activeAuth, (u) => {
       unsubLectures?.();
       unsubThreads?.();
       unsubPodcasts?.();
@@ -407,7 +508,7 @@ export default function App() {
       unsubThreads?.();
       unsubPodcasts?.();
     };
-  }, [showToast]);
+  }, [showToast, isOfflineMode]);
 
   const subscribedFeeds = user ? userPodcastFeeds : localPodcastFeeds;
 
@@ -536,8 +637,8 @@ export default function App() {
 
   const lectureThreads = useMemo(() => {
     if (!activeLecture) return [];
-    return userThreads.filter((t) => t.lectureId === activeLecture.id);
-  }, [userThreads, activeLecture]);
+    return allThreads.filter((t) => t.lectureId === activeLecture.id);
+  }, [allThreads, activeLecture]);
 
   const activeSavedThread = useMemo(() => {
     if (!activeThreadId) return null;
@@ -560,6 +661,7 @@ export default function App() {
     currentSentenceIndex: 0,
     spoilerMode,
     tutorStyle,
+    useLocalLibrary,
   });
 
   const currentSentenceIndex = useMemo(() => {
@@ -813,7 +915,7 @@ export default function App() {
         setIsFullscreenTutorOpen(true);
       }
       setMobileView('tutor');
-      if (interactionMode === 'live') {
+      if (!isOfflineMode && interactionMode === 'live') {
         setLiveAutoStartNonce((n) => n + 1);
       }
     },
@@ -827,6 +929,7 @@ export default function App() {
       activeLecture,
       activeSavedThread,
       interactionMode,
+      isOfflineMode,
     ]
   );
 
@@ -948,6 +1051,7 @@ export default function App() {
     currentSentenceIndex,
     spoilerMode,
     tutorStyle,
+    useLocalLibrary,
   };
 
   const handleAppendMessages = useCallback(async (newMsgs: QaMessage[], mode: InteractionMode) => {
@@ -955,13 +1059,67 @@ export default function App() {
     if (!snap.activeLecture || newMsgs.length === 0) return;
 
     const combined = [...snap.activeMessages, ...newMsgs];
-    const currentUser = auth?.currentUser;
+    const currentUser = snap.useLocalLibrary ? null : getFirebaseAuth()?.currentUser || null;
 
     // Update ref synchronously so back-to-back calls before the next render append sequentially
     latestThreadStateRef.current = {
       ...snap,
       activeMessages: combined,
     };
+
+    if (snap.useLocalLibrary) {
+      const existingId = snap.activeSavedThread?.id || snap.activeThreadId;
+      const threadId = existingId || `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const anchorTime = snap.activeSavedThread
+        ? snap.activeSavedThread.anchorTimeSec
+        : snap.draftAnchor?.timeSec ?? snap.currentTimeSec;
+      const anchorIdx = snap.activeSavedThread
+        ? snap.activeSavedThread.anchorSentenceIndex
+        : snap.draftAnchor?.sentenceIndex ?? snap.currentSentenceIndex;
+      const anchorText = snap.activeSavedThread
+        ? snap.activeSavedThread.anchorSentenceText
+        : snap.draftAnchor?.text || snap.activeLecture.sentences[anchorIdx]?.text || '';
+      const firstUserMsg = combined.find((m) => m.role === 'user');
+      const title =
+        snap.activeSavedThread?.title ||
+        (firstUserMsg?.text || 'Lecture Q&A').slice(0, 120);
+      const now = Date.now();
+
+      const updatedRecord: QaThreadRecord = {
+        id: threadId,
+        ownerId: 'local',
+        lectureId: snap.activeLecture.id,
+        anchorTimeSec: Number(anchorTime.toFixed(2)),
+        anchorSentenceIndex: anchorIdx,
+        anchorSentenceText: anchorText,
+        title,
+        spoilerMode: snap.spoilerMode,
+        tutorStyle: snap.tutorStyle,
+        interactionMode: mode,
+        messages: combined,
+        messageCount: combined.length,
+        createdAtMs: snap.activeSavedThread?.createdAtMs || now,
+        updatedAtMs: now,
+      };
+
+      latestThreadStateRef.current = {
+        ...latestThreadStateRef.current,
+        activeThreadId: threadId,
+      };
+
+      setActiveThreadId(threadId);
+      setDraftMessages(combined);
+      setLocalThreads((prev) => {
+        const exists = prev.some((t) => t.id === threadId);
+        const next = exists
+          ? prev.map((t) => (t.id === threadId ? updatedRecord : t))
+          : [...prev, updatedRecord];
+        next.sort((a, b) => a.anchorTimeSec - b.anchorTimeSec || b.updatedAtMs - a.updatedAtMs);
+        saveLocalThreads(next);
+        return next;
+      });
+      return;
+    }
 
     if (currentUser) {
       const existingId = snap.activeSavedThread?.id || snap.activeThreadId;
@@ -1024,11 +1182,6 @@ export default function App() {
 
   const handleSaveCurrentThread = async () => {
     if (!activeLecture || draftMessages.length === 0) return;
-    let currentUser = auth?.currentUser || null;
-    if (!currentUser) {
-      currentUser = await handleSignIn();
-      if (!currentUser) return;
-    }
 
     const threadId = `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const anchorTime = draftAnchor?.timeSec ?? currentTimeSec;
@@ -1036,6 +1189,42 @@ export default function App() {
     const anchorText = draftAnchor?.text || activeLecture.sentences[anchorIdx]?.text || '';
     const firstUserMsg = draftMessages.find((m) => m.role === 'user');
     const title = (firstUserMsg?.text || 'Lecture Q&A').slice(0, 120);
+
+    if (useLocalLibrary) {
+      const now = Date.now();
+      const record: QaThreadRecord = {
+        id: threadId,
+        ownerId: 'local',
+        lectureId: activeLecture.id,
+        anchorTimeSec: Number(anchorTime.toFixed(2)),
+        anchorSentenceIndex: anchorIdx,
+        anchorSentenceText: anchorText,
+        title,
+        spoilerMode,
+        tutorStyle,
+        interactionMode: isOfflineMode ? 'chat' : interactionMode,
+        messages: draftMessages,
+        messageCount: draftMessages.length,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      setLocalThreads((prev) => {
+        const next = [...prev, record].sort(
+          (a, b) => a.anchorTimeSec - b.anchorTimeSec || b.updatedAtMs - a.updatedAtMs
+        );
+        saveLocalThreads(next);
+        return next;
+      });
+      setActiveThreadId(threadId);
+      showToast('Q&A marker saved locally on this device!');
+      return;
+    }
+
+    let currentUser = getFirebaseAuth()?.currentUser || null;
+    if (!currentUser) {
+      currentUser = await handleSignIn();
+      if (!currentUser) return;
+    }
 
     await saveQaThreadDoc(
       currentUser.uid,
@@ -1068,8 +1257,8 @@ export default function App() {
     const isVid = isVideoBlob(payload.audioFile);
     const lectureId = `lec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    if (isFirebaseConfigured) {
-      let currentUser = auth?.currentUser || null;
+    if (!useLocalLibrary) {
+      let currentUser = getFirebaseAuth()?.currentUser || null;
       if (!currentUser) {
         currentUser = await handleSignIn();
         if (!currentUser) {
@@ -1101,7 +1290,7 @@ export default function App() {
       return;
     }
 
-    // Local-only library mode when Firebase config is not present
+    // On-device library mode (100% Offline Local LLM mode or no Firebase config)
     const persisted = await saveAudioBlob(lectureId, payload.audioFile);
     const now = Date.now();
     const newLocal: LectureRecord = {
@@ -1160,7 +1349,7 @@ export default function App() {
     const src = bundle.manifest.lecture;
     const isVid = isVideoBlob(bundle.audioFile) || isVideoLecture({ audioFileName: src.audioFileName });
 
-    if (!isFirebaseConfigured) {
+    if (useLocalLibrary) {
       const lectureId = `lec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       if (bundle.audioFile) {
         await saveAudioBlob(lectureId, bundle.audioFile);
@@ -1184,6 +1373,42 @@ export default function App() {
       const nextLocal = [imported, ...localLectures];
       setLocalLectures(nextLocal);
       saveLocalLectures(nextLocal);
+
+      const importedThreadsRaw = Array.isArray(bundle.manifest.threads) ? bundle.manifest.threads : [];
+      if (importedThreadsRaw.length > 0) {
+        const addedThreads: QaThreadRecord[] = [];
+        for (let i = 0; i < importedThreadsRaw.length; i++) {
+          const t = importedThreadsRaw[i];
+          if (!t || !Array.isArray(t.messages) || t.messages.length === 0) continue;
+          addedThreads.push({
+            id: `qa-${now + i}-${Math.random().toString(36).slice(2, 6)}`,
+            ownerId: 'local',
+            lectureId,
+            anchorTimeSec: Number(t.anchorTimeSec || 0),
+            anchorSentenceIndex: Number(t.anchorSentenceIndex || 0),
+            anchorSentenceText: String(t.anchorSentenceText || ''),
+            title: String(t.title || 'Q&A Bookmark'),
+            spoilerMode: t.spoilerMode === 'full-context' ? 'full-context' : 'no-spoilers',
+            tutorStyle:
+              t.tutorStyle === 'socratic' || t.tutorStyle === 'deep-dive' ? t.tutorStyle : 'concise',
+            interactionMode: t.interactionMode === 'live' ? 'live' : 'chat',
+            messages: t.messages,
+            messageCount: t.messages.length,
+            createdAtMs: now,
+            updatedAtMs: now,
+          });
+        }
+        if (addedThreads.length > 0) {
+          setLocalThreads((prev) => {
+            const next = [...prev, ...addedThreads].sort(
+              (a, b) => a.anchorTimeSec - b.anchorTimeSec || b.updatedAtMs - a.updatedAtMs
+            );
+            saveLocalThreads(next);
+            return next;
+          });
+        }
+      }
+
       const refreshedCache = await listCachedAudioIds();
       setCachedAudioIds(refreshedCache);
       setActiveLectureId(lectureId);
@@ -1197,7 +1422,7 @@ export default function App() {
       return;
     }
 
-    let currentUser = auth?.currentUser || null;
+    let currentUser = getFirebaseAuth()?.currentUser || null;
     if (!currentUser) {
       currentUser = await handleSignIn();
       if (!currentUser) {
@@ -1276,12 +1501,17 @@ export default function App() {
   };
 
   const handleDeleteLecture = async (lectureId: string) => {
-    if (isFirebaseConfigured) {
+    if (!useLocalLibrary) {
       await deleteLectureDoc(lectureId);
     } else {
       const nextLocal = localLectures.filter((l) => l.id !== lectureId);
       setLocalLectures(nextLocal);
       saveLocalLectures(nextLocal);
+      setLocalThreads((prev) => {
+        const next = prev.filter((t) => t.lectureId !== lectureId);
+        saveLocalThreads(next);
+        return next;
+      });
     }
     await deleteAudioBlob(lectureId);
     delete positionsMapRef.current[lectureId];
@@ -1295,7 +1525,15 @@ export default function App() {
   };
 
   const handleDeleteThread = async (threadId: string) => {
-    await deleteQaThreadDoc(threadId);
+    if (useLocalLibrary) {
+      setLocalThreads((prev) => {
+        const next = prev.filter((t) => t.id !== threadId);
+        saveLocalThreads(next);
+        return next;
+      });
+    } else {
+      await deleteQaThreadDoc(threadId);
+    }
     if (activeThreadId === threadId) {
       setActiveThreadId(null);
       setDraftMessages([]);
@@ -1410,10 +1648,22 @@ export default function App() {
       handleCaptureVideoFrame();
     }
     persistSnapshot({ currentTimeSec: t, wasPlaying: false });
-    if (user && activeLecture && !activeLecture.isDemo) {
-      lastSavedProgressRef.current = t;
+    if (activeLecture && !activeLecture.isDemo) {
       const idx = findActiveSentenceIndex(activeLecture.sentences, t);
-      void updateLectureProgress(activeLecture.id, t, idx).catch(() => {});
+      if (useLocalLibrary) {
+        setLocalLectures((prev) => {
+          const next = prev.map((l) =>
+            l.id === activeLecture.id
+              ? { ...l, lastPositionSec: Number(t.toFixed(2)), lastSentenceIndex: idx, updatedAtMs: Date.now() }
+              : l
+          );
+          saveLocalLectures(next);
+          return next;
+        });
+      } else if (user) {
+        lastSavedProgressRef.current = t;
+        void updateLectureProgress(activeLecture.id, t, idx).catch(() => {});
+      }
     }
   };
 
@@ -1466,6 +1716,8 @@ export default function App() {
         onInstallPwa={() => void handleInstallPwa()}
         showKeyButton={!serverAiConfigured}
         hasClientApiKey={Boolean(clientApiKey)}
+        isOfflineMode={isOfflineMode}
+        localModelName={aiSettings.local.model}
         onOpenApiKey={() => setIsApiKeyOpen(true)}
       />
 
@@ -1593,7 +1845,7 @@ export default function App() {
               {!audioSrc && !activeLecture.isDemo && (
                 <div className="audio-missing-bar">
                   <span>
-                    Transcript synced. Attach{' '}
+                    {useLocalLibrary ? 'Transcript saved locally.' : 'Transcript synced.'} Attach{' '}
                     <strong>{activeLecture.audioFileName || (isActiveVideo ? 'your video' : 'your MP3')}</strong> or
                     import your <strong>.lectura.zip</strong> bundle on this device.
                   </span>
@@ -1635,6 +1887,7 @@ export default function App() {
                   threads={lectureThreads}
                   activeThreadId={activeThreadId}
                   isLiveActive={isLiveActive}
+                  isOfflineMode={isOfflineMode}
                   transcriptCollapsed={transcriptCollapsed}
                   isFullscreen={isFullscreen}
                   isFullscreenTutorOpen={isFullscreenTutorOpen}
@@ -1670,6 +1923,7 @@ export default function App() {
                     threads={lectureThreads}
                     activeThreadId={activeThreadId}
                     isLiveActive={isLiveActive}
+                    isOfflineMode={isOfflineMode}
                     onTogglePlay={togglePlay}
                     onSeek={seekTo}
                     onSkip={skipBy}
@@ -1709,6 +1963,10 @@ export default function App() {
             currentSentenceIndex={currentSentenceIndex}
             isLecturePlaying={isPlaying}
             isSignedIn={Boolean(user)}
+            isOfflineMode={isOfflineMode}
+            isLocalLibraryMode={useLocalLibrary}
+            localLlmConfig={aiSettings.local}
+            localLlmProxyAvailable={localLlmProxyAvailable}
             serverAiConfigured={serverAiConfigured}
             clientApiKey={clientApiKey}
             onOpenApiKey={() => setIsApiKeyOpen(true)}
@@ -1760,6 +2018,7 @@ export default function App() {
           threads={lectureThreads}
           activeThreadId={activeThreadId}
           isLiveActive={isLiveActive}
+          isOfflineMode={isOfflineMode}
           resumePromptSec={resumePromptSec}
           onTogglePlay={togglePlay}
           onSeek={seekTo}
@@ -1778,6 +2037,8 @@ export default function App() {
         activeLectureId={activeLecture?.id || ''}
         cachedAudioIds={cachedAudioIds}
         isSignedIn={Boolean(user)}
+        isOfflineMode={isOfflineMode}
+        isLocalLibraryMode={useLocalLibrary}
         onClose={() => setIsLibraryOpen(false)}
         onSelectLecture={handleSelectLecture}
         onExportLecture={(lec) => setExportLectureTarget(lec)}
@@ -1797,6 +2058,9 @@ export default function App() {
         autoResumePending={autoResumePendingTx}
         isSignedIn={Boolean(user)}
         isCloudSyncConfigured={isFirebaseConfigured}
+        isOfflineMode={isOfflineMode}
+        localLlmConfig={aiSettings.local}
+        localLlmProxyAvailable={localLlmProxyAvailable}
         serverAiConfigured={serverAiConfigured}
         clientApiKey={clientApiKey}
         subscribedFeeds={subscribedFeeds}
@@ -1818,7 +2082,7 @@ export default function App() {
         lecture={exportLectureTarget}
         threads={
           exportLectureTarget
-            ? userThreads.filter((t) => t.lectureId === exportLectureTarget.id)
+            ? allThreads.filter((t) => t.lectureId === exportLectureTarget.id)
             : []
         }
         resolveAudioBlob={resolveAudioBlob}
@@ -1828,11 +2092,14 @@ export default function App() {
 
       <ApiKeyModal
         isOpen={isApiKeyOpen}
+        aiSettings={aiSettings}
         currentKey={clientApiKey}
         serverAiConfigured={serverAiConfigured}
+        localLlmProxyAvailable={localLlmProxyAvailable}
         onClose={() => setIsApiKeyOpen(false)}
         onSaveKey={handleSaveClientKey}
         onClearKey={handleClearClientKey}
+        onSaveAiSettings={handleSaveAiSettings}
       />
 
       {toast && (

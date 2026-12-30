@@ -1,6 +1,22 @@
 export type SpoilerMode = 'no-spoilers' | 'full-context';
 export type TutorStyle = 'concise' | 'socratic' | 'deep-dive';
 export type InteractionMode = 'live' | 'chat';
+export type AiProviderMode = 'gemini' | 'local';
+export type LocalContextBudget = 'compact' | 'balanced' | 'large' | 'full';
+
+export interface LocalLlmConfig {
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  contextBudget: LocalContextBudget;
+  sttBaseUrl: string;
+  sttModel: string;
+}
+
+export interface AiSettings {
+  provider: AiProviderMode;
+  local: LocalLlmConfig;
+}
 
 export interface TranscriptSentence {
   index: number;

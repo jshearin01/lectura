@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { Mic, Pause, Play, RotateCcw, RotateCw } from 'lucide-react';
+import { MessageSquare, Mic, Pause, Play, RotateCcw, RotateCw } from 'lucide-react';
 import type { QaThreadRecord } from '../types';
 import { formatTime } from '../lib/transcriptParser';
 
@@ -12,6 +12,7 @@ interface MobilePlayerDockProps {
   threads: QaThreadRecord[];
   activeThreadId: string | null;
   isLiveActive: boolean;
+  isOfflineMode?: boolean;
   resumePromptSec: number | null;
   onTogglePlay: () => void;
   onSeek: (timeSec: number) => void;
@@ -31,6 +32,7 @@ export const MobilePlayerDock: React.FC<MobilePlayerDockProps> = ({
   threads,
   activeThreadId,
   isLiveActive,
+  isOfflineMode = false,
   resumePromptSec,
   onTogglePlay,
   onSeek,
@@ -176,7 +178,7 @@ export const MobilePlayerDock: React.FC<MobilePlayerDockProps> = ({
           className={`btn ${isLiveActive ? 'btn-teal' : 'btn-primary'} mobile-ask-btn`}
           onClick={onPauseAndAsk}
         >
-          <Mic size={16} />
+          {isOfflineMode ? <MessageSquare size={16} /> : <Mic size={16} />}
           <span>{isPlaying ? 'Pause & Ask' : isLiveActive ? 'Live Tutor' : 'Ask AI'}</span>
         </button>
       </div>

@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { Mic, Pause, Play, RotateCcw, RotateCw } from 'lucide-react';
+import { MessageSquare, Mic, Pause, Play, RotateCcw, RotateCw } from 'lucide-react';
 import type { QaThreadRecord } from '../types';
 import { formatTime } from '../lib/transcriptParser';
 
@@ -14,6 +14,7 @@ interface AudioPlayerProps {
   threads: QaThreadRecord[];
   activeThreadId: string | null;
   isLiveActive: boolean;
+  isOfflineMode?: boolean;
   onTogglePlay: () => void;
   onSeek: (timeSec: number) => void;
   onSkip: (deltaSec: number) => void;
@@ -33,6 +34,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   threads,
   activeThreadId,
   isLiveActive,
+  isOfflineMode = false,
   onTogglePlay,
   onSeek,
   onSkip,
@@ -140,7 +142,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           onClick={onPauseAndAsk}
           title="Pause recording and ask the AI tutor (Shortcut: I)"
         >
-          <Mic size={16} />
+          {isOfflineMode ? <MessageSquare size={16} /> : <Mic size={16} />}
           <span>{isPlaying ? 'Pause & Ask AI' : isLiveActive ? 'Live Tutor Active' : 'Ask AI at This Moment'}</span>
         </button>
       </div>

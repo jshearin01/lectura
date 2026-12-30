@@ -12,9 +12,15 @@ import {
   Sparkles,
   StopCircle,
   Upload,
+  WifiOff,
   X,
 } from 'lucide-react';
-import type { ParsedPodcastFeed, PodcastFeedRecord, TranscriptSentence } from '../types';
+import type {
+  LocalLlmConfig,
+  ParsedPodcastFeed,
+  PodcastFeedRecord,
+  TranscriptSentence,
+} from '../types';
 import {
   UPLOAD_MEDIA_ACCEPT,
   isVideoBlob,
@@ -42,6 +48,9 @@ interface UploadModalProps {
   autoResumePending?: boolean;
   isSignedIn: boolean;
   isCloudSyncConfigured?: boolean;
+  isOfflineMode: boolean;
+  localLlmConfig: LocalLlmConfig;
+  localLlmProxyAvailable: boolean;
   serverAiConfigured: boolean;
   clientApiKey: string;
   subscribedFeeds: PodcastFeedRecord[];
@@ -68,6 +77,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   autoResumePending = false,
   isSignedIn,
   isCloudSyncConfigured = true,
+  isOfflineMode,
+  localLlmConfig,
+  localLlmProxyAvailable,
   serverAiConfigured,
   clientApiKey,
   subscribedFeeds,
@@ -80,13 +92,16 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   onUnsubscribeFeed,
   onMarkEpisodeImported,
 }) => {
+  const hasLocalWhisper = Boolean(localLlmConfig.sttBaseUrl.trim());
   const [modalMode, setModalMode] = useState<UploadModalMode>(initialMode);
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [durationSec, setDurationSec] = useState(0);
   const [title, setTitle] = useState('');
   const [speaker, setSpeaker] = useState('');
   const [description, setDescription] = useState('');
-  const [transcriptTab, setTranscriptTab] = useState<'auto' | 'manual'>('auto');
+  const [transcriptTab, setTranscriptTab] = useState<'auto' | 'manual'>(
+    isOfflineMode && !hasLocalWhisper ? 'manual' : 'auto'
+  );
   const [manualText, setManualText] = useState('');
   const [manualFileName, setManualFileName] = useState('');
   const [autoSentences, setAutoSentences] = useState<TranscriptSentence[]>([]);
@@ -133,10 +148,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   useEffect(() => {
     if (isOpen && !isLocked) {
-      setModalMode(initialMode);
+      setModalMode(isOfflineMode && initialMode === 'podcast' ? 'create' : initialMode);
+      if (isOfflineMode && !hasLocalWhisper) {
+        setTranscriptTab('manual');
+      }
       setError(null);
     }
-  }, [isOpen, initialMode, isLocked]);
+  }, [isOpen, initialMode, isLocked, isOfflineMode, hasLocalWhisper]);
 
   // Guard accidental browser tab close while actively downloading or transcribing
   useEffect(() => {
@@ -167,7 +185,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   }, [isOpen, isLocked, onClose]);
 
   const executeJob = async (job: PendingTranscribeJob, transcribeBlob: Blob) => {
-    if (!serverAiConfigured && !clientApiKey) {
+    if (isOfflineMode) {
+      if (!hasLocalWhisper) {
+        setError(
+          'Cloud auto-transcription is disabled in 100% Offline mode. Attach an SRT/VTT/TXT/JSON transcript or configure an optional local Whisper server in AI Settings.'
+        );
+        return;
+      }
+    } else if (!serverAiConfigured && !clientApiKey) {
       onOpenApiKey();
       return;
     }
@@ -184,6 +209,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         job,
         file: transcribeBlob,
         clientApiKey,
+        localWhisper: isOfflineMode
+          ? { config: localLlmConfig, useLocalProxy: localLlmProxyAvailable }
+          : null,
         signal: controller.signal,
         onNeedsApiKey: onOpenApiKey,
         onProgress: (prog, updatedJob) => {
@@ -386,7 +414,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       setError('Select a video (MP4, WebM, MOV) or audio (MP3, M4A, WAV) file first.');
       return;
     }
-    if (!serverAiConfigured && !clientApiKey) {
+    if (isOfflineMode) {
+      if (!hasLocalWhisper) {
+        setError(
+          'Attach an SRT/VTT/TXT/JSON transcript below, or configure an optional local Whisper server in AI Settings.'
+        );
+        return;
+      }
+    } else if (!serverAiConfigured && !clientApiKey) {
       onOpenApiKey();
       return;
     }
@@ -639,19 +674,57 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           {error && modalMode !== 'podcast' && <div className="error-inline">{error}</div>}
 
           {modalMode === 'podcast' ? (
-            <PodcastFeedPanel
-              subscribedFeeds={subscribedFeeds}
-              isSignedIn={isSignedIn}
-              serverAiConfigured={serverAiConfigured}
-              clientApiKey={clientApiKey}
-              onOpenApiKey={onOpenApiKey}
-              onSubscribeFeed={onSubscribeFeed}
-              onToggleAutoCheck={onToggleAutoCheckFeed}
-              onUnsubscribeFeed={onUnsubscribeFeed}
-              onMarkEpisodeImported={onMarkEpisodeImported}
-              onEpisodeReady={handlePodcastEpisodeReady}
-              onBusyChange={handlePodcastBusyChange}
-            />
+            isOfflineMode ? (
+              <div className="offline-guarantee-box" style={{ flexDirection: 'column', gap: 10, padding: 16 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
+                  <WifiOff size={16} style={{ color: 'var(--teal)' }} />
+                  <span>Podcast RSS feeds require an internet connection</span>
+                </div>
+                <p style={{ margin: 0, fontSize: '0.84rem', lineHeight: 1.5, color: 'var(--text-secondary)' }}>
+                  You&apos;re currently in <strong>100% Offline Local LLM</strong> mode, so online podcast directory search and RSS streaming are disabled. Load local audio/video files or a <code>.lectura.zip</code> bundle instead, or switch back to Cloud AI in AI Settings.
+                </p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => setModalMode('create')}
+                  >
+                    Add Local Audio / Video
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setModalMode('import')}
+                  >
+                    Import .lectura.zip
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      onClose();
+                      onOpenApiKey();
+                    }}
+                  >
+                    AI Settings
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <PodcastFeedPanel
+                subscribedFeeds={subscribedFeeds}
+                isSignedIn={isSignedIn}
+                serverAiConfigured={serverAiConfigured}
+                clientApiKey={clientApiKey}
+                onOpenApiKey={onOpenApiKey}
+                onSubscribeFeed={onSubscribeFeed}
+                onToggleAutoCheck={onToggleAutoCheckFeed}
+                onUnsubscribeFeed={onUnsubscribeFeed}
+                onMarkEpisodeImported={onMarkEpisodeImported}
+                onEpisodeReady={handlePodcastEpisodeReady}
+                onBusyChange={handlePodcastBusyChange}
+              />
+            )
           ) : modalMode === 'import' ? (
             <div>
               <span className="field-label">Select or drop a .lectura.zip file exported from another device</span>
@@ -909,41 +982,77 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                       </>
                     ) : (
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                        <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', flex: 1 }}>
-                          {autoSentences.length > 0
-                            ? `Transcribed ${autoSentences.length} timestamped sentences.`
-                            : hasResumableCheckpoint
-                              ? 'Saved partial transcription found — resume right where you left off.'
-                              : 'Parallel chunked AI transcription with live progress & auto-resume.'}
-                        </div>
-                        <div style={{ display: 'flex', gap: 6 }}>
-                          {hasResumableCheckpoint && (
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              style={{ color: 'var(--danger)' }}
-                              onClick={() => void handleCancelAndDiscard()}
-                            >
-                              Discard
-                            </button>
-                          )}
-                          <button
-                            id="btn-run-autotranscribe"
-                            type="button"
-                            className="btn btn-teal btn-sm"
-                            disabled={!audioFile || isTranscribing}
-                            onClick={() => void handleAutoTranscribe()}
-                          >
-                            {hasResumableCheckpoint ? <RotateCcw size={14} /> : <Sparkles size={14} />}
-                            <span>
-                              {hasResumableCheckpoint
-                                ? 'Resume Transcription'
-                                : autoSentences.length > 0
-                                  ? 'Re-Transcribe'
-                                  : 'Auto-Transcribe'}
-                            </span>
-                          </button>
-                        </div>
+                        {isOfflineMode && !hasLocalWhisper ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
+                            <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                              <strong>100% Offline Mode:</strong> Cloud auto-transcription is disabled. Attach an existing{' '}
+                              <code>.srt</code>, <code>.vtt</code>, <code>.txt</code>, <code>.md</code>, or{' '}
+                              <code>.json</code> transcript, or configure an optional local Whisper server in AI Settings.
+                            </div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                onClick={() => setTranscriptTab('manual')}
+                              >
+                                <FileText size={14} />
+                                <span>Attach / Paste Transcript</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => {
+                                  onClose();
+                                  onOpenApiKey();
+                                }}
+                              >
+                                <span>Configure Local Whisper</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', flex: 1 }}>
+                              {autoSentences.length > 0
+                                ? `Transcribed ${autoSentences.length} timestamped sentences.`
+                                : hasResumableCheckpoint
+                                  ? 'Saved partial transcription found — resume right where you left off.'
+                                  : isOfflineMode
+                                    ? `Offline transcription via local Whisper (${localLlmConfig.sttBaseUrl}).`
+                                    : 'Parallel chunked AI transcription with live progress & auto-resume.'}
+                            </div>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              {hasResumableCheckpoint && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ color: 'var(--danger)' }}
+                                  onClick={() => void handleCancelAndDiscard()}
+                                >
+                                  Discard
+                                </button>
+                              )}
+                              <button
+                                id="btn-run-autotranscribe"
+                                type="button"
+                                className="btn btn-teal btn-sm"
+                                disabled={!audioFile || isTranscribing}
+                                onClick={() => void handleAutoTranscribe()}
+                              >
+                                {hasResumableCheckpoint ? <RotateCcw size={14} /> : <Sparkles size={14} />}
+                                <span>
+                                  {hasResumableCheckpoint
+                                    ? 'Resume Transcription'
+                                    : autoSentences.length > 0
+                                      ? 'Re-Transcribe'
+                                      : isOfflineMode
+                                        ? 'Local Transcribe'
+                                        : 'Auto-Transcribe'}
+                                </span>
+                              </button>
+                            </div>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1053,10 +1162,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     ? 'Importing...'
                     : 'Saving...'
                   : modalMode === 'import'
-                    ? isSignedIn || !isCloudSyncConfigured
+                    ? isSignedIn || !isCloudSyncConfigured || isOfflineMode
                       ? 'Import & Open Lecture'
                       : 'Sign in with Google & Import'
-                    : isSignedIn || !isCloudSyncConfigured
+                    : isSignedIn || !isCloudSyncConfigured || isOfflineMode
                       ? 'Save & Open Lecture'
                       : 'Sign in with Google & Save'}
             </button>

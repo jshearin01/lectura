@@ -1,6 +1,16 @@
 import React from 'react';
 import type { User } from 'firebase/auth';
-import { BookOpen, ChevronDown, Download, KeyRound, LogOut, Plus, User as UserIcon } from 'lucide-react';
+import {
+  BookOpen,
+  ChevronDown,
+  Cpu,
+  Download,
+  KeyRound,
+  LogOut,
+  Plus,
+  User as UserIcon,
+  WifiOff,
+} from 'lucide-react';
 
 interface HeaderProps {
   lectureTitle: string;
@@ -13,6 +23,8 @@ interface HeaderProps {
   onInstallPwa: () => void;
   showKeyButton: boolean;
   hasClientApiKey: boolean;
+  isOfflineMode: boolean;
+  localModelName: string;
   onOpenApiKey: () => void;
 }
 
@@ -27,8 +39,13 @@ export const Header: React.FC<HeaderProps> = ({
   onInstallPwa,
   showKeyButton,
   hasClientApiKey,
+  isOfflineMode,
+  localModelName,
   onOpenApiKey,
 }) => {
+  const shortLocalModel =
+    localModelName.length > 18 ? `${localModelName.slice(0, 17)}…` : localModelName;
+
   return (
     <header className="top-header">
       <div className="header-left">
@@ -73,17 +90,51 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
         )}
 
-        {showKeyButton && (
+        {isOfflineMode ? (
+          <button
+            id="btn-open-api-key"
+            type="button"
+            className="btn btn-sm header-icon-mobile btn-teal"
+            onClick={onOpenApiKey}
+            aria-label="Offline Local LLM settings"
+            title={
+              localModelName
+                ? `100% Offline Local LLM (${localModelName}) — click to configure or switch to Cloud AI`
+                : '100% Offline Local LLM — click to select a local model'
+            }
+          >
+            <WifiOff size={15} />
+            <span className="hide-mobile">
+              {shortLocalModel ? `Offline · ${shortLocalModel}` : 'Offline LLM'}
+            </span>
+          </button>
+        ) : showKeyButton ? (
           <button
             id="btn-open-api-key"
             type="button"
             className={`btn btn-sm header-icon-mobile ${hasClientApiKey ? 'btn-secondary' : 'btn-teal'}`}
             onClick={onOpenApiKey}
-            aria-label={hasClientApiKey ? 'Manage Gemini API key' : 'Set Gemini API key'}
-            title={hasClientApiKey ? 'Manage Gemini API key on this device' : 'Add Gemini API key to activate AI voice tutor'}
+            aria-label={hasClientApiKey ? 'Manage AI mode and Gemini API key' : 'Set AI mode or Gemini API key'}
+            title={
+              hasClientApiKey
+                ? 'Manage Gemini API key or switch to Offline Local LLM'
+                : 'Add Gemini API key or switch to Offline Local LLM'
+            }
           >
             <KeyRound size={15} />
-            <span className="hide-mobile">{hasClientApiKey ? 'AI Key Set' : 'Set AI Key'}</span>
+            <span className="hide-mobile">{hasClientApiKey ? 'AI Settings' : 'Set AI Key'}</span>
+          </button>
+        ) : (
+          <button
+            id="btn-open-api-key"
+            type="button"
+            className="btn btn-secondary btn-sm header-icon-mobile"
+            onClick={onOpenApiKey}
+            aria-label="AI Mode settings"
+            title="AI Mode settings — using Cloud Gemini (default). Click to switch to Offline Local LLM."
+          >
+            <Cpu size={15} />
+            <span className="hide-mobile">AI Mode</span>
           </button>
         )}
 
@@ -93,50 +144,55 @@ export const Header: React.FC<HeaderProps> = ({
           className="btn btn-secondary btn-sm header-icon-mobile"
           onClick={onOpenUpload}
           aria-label="Upload or import lecture"
-          title="Upload MP4 video, MP3 audio, podcast, or .lectura.zip bundle"
+          title={
+            isOfflineMode
+              ? 'Add local video/audio + transcript or import .lectura.zip bundle'
+              : 'Upload MP4 video, MP3 audio, podcast, or .lectura.zip bundle'
+          }
         >
           <Plus size={16} />
           <span className="hide-mobile">Upload / Import</span>
         </button>
 
-        {user ? (
-          <div className="user-pill">
-            {user.photoURL ? (
-              <img
-                src={user.photoURL}
-                alt={user.displayName || 'Account'}
-                className="user-avatar"
-                referrerPolicy="no-referrer"
-              />
-            ) : (
-              <span className="user-avatar">
-                {(user.displayName || user.email || 'U')[0].toUpperCase()}
-              </span>
-            )}
-            <span className="hide-mobile">{user.displayName?.split(' ')[0] || 'Synced'}</span>
+        {!isOfflineMode &&
+          (user ? (
+            <div className="user-pill">
+              {user.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || 'Account'}
+                  className="user-avatar"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <span className="user-avatar">
+                  {(user.displayName || user.email || 'U')[0].toUpperCase()}
+                </span>
+              )}
+              <span className="hide-mobile">{user.displayName?.split(' ')[0] || 'Synced'}</span>
+              <button
+                id="btn-sign-out"
+                type="button"
+                className="btn-ghost"
+                onClick={onSignOut}
+                title="Sign out"
+                aria-label="Sign out"
+                style={{ display: 'grid', placeItems: 'center', width: 26, height: 26, borderRadius: '50%' }}
+              >
+                <LogOut size={14} />
+              </button>
+            </div>
+          ) : (
             <button
-              id="btn-sign-out"
+              id="btn-sign-in"
               type="button"
-              className="btn-ghost"
-              onClick={onSignOut}
-              title="Sign out"
-              aria-label="Sign out"
-              style={{ display: 'grid', placeItems: 'center', width: 26, height: 26, borderRadius: '50%' }}
+              className="btn btn-primary btn-sm header-signin-btn"
+              onClick={onSignIn}
             >
-              <LogOut size={14} />
+              <UserIcon size={14} />
+              <span>Sign in</span>
             </button>
-          </div>
-        ) : (
-          <button
-            id="btn-sign-in"
-            type="button"
-            className="btn btn-primary btn-sm header-signin-btn"
-            onClick={onSignIn}
-          >
-            <UserIcon size={14} />
-            <span>Sign in</span>
-          </button>
-        )}
+          ))}
       </div>
     </header>
   );

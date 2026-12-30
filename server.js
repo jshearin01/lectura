@@ -9,13 +9,36 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Type } from '@google/genai';
 import { buildTutorSystemPrompt, buildTranscriptionPrompt } from './lib/prompts.js';
 import { safeFetch, readBoundedText, parsePodcastRss } from './lib/podcast.js';
+import {
+  DEFAULT_LOCAL_LLM_BASE_URL,
+  buildLocalChatMessages,
+  isLikelyVisionRejection,
+  listLocalModels,
+  requestLocalChatCompletion,
+  transcribeChunkWithLocalWhisper,
+} from './lib/localLlm.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 8080);
-const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE);
+const HOST = IS_CLOUD_RUN ? '0.0.0.0' : '127.0.0.1';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+
+// Optional 100% offline local LLM proxy (strictly disabled on Cloud Run to prevent SSRF)
+const LOCAL_LLM_PROXY_ENABLED = !IS_CLOUD_RUN;
+const LOCAL_LLM_ALLOW_LAN =
+  LOCAL_LLM_PROXY_ENABLED &&
+  (process.env.LOCAL_LLM_ALLOW_LAN === 'true' || process.env.LOCAL_LLM_ALLOW_LAN === '1');
+const LOCAL_LLM_BASE_URL = String(process.env.LOCAL_LLM_BASE_URL || '').trim();
+const LOCAL_LLM_MODEL = String(process.env.LOCAL_LLM_MODEL || '').trim();
+const LOCAL_LLM_API_KEY = String(process.env.LOCAL_LLM_API_KEY || '').trim();
+const LOCAL_STT_BASE_URL = String(process.env.LOCAL_STT_BASE_URL || '').trim();
+const LOCAL_STT_MODEL = String(process.env.LOCAL_STT_MODEL || '').trim();
+const DEFAULT_OFFLINE_MODE =
+  LOCAL_LLM_PROXY_ENABLED &&
+  (process.env.LECTURA_OFFLINE === 'true' || process.env.LECTURA_OFFLINE === '1');
 
 const CHAT_MODELS = [
   process.env.GEMINI_CHAT_MODEL || 'gemini-3.8-flash',
@@ -144,6 +167,14 @@ app.get('/api/health', (_req, res) => {
     serverAiConfigured: Boolean(serverAi),
     liveModel: LIVE_MODELS[0],
     chatModel: CHAT_MODEL,
+    localLlmProxyAvailable: LOCAL_LLM_PROXY_ENABLED,
+    defaultOfflineMode: DEFAULT_OFFLINE_MODE,
+    localLlmDefaults: {
+      baseUrl: LOCAL_LLM_BASE_URL || DEFAULT_LOCAL_LLM_BASE_URL,
+      model: LOCAL_LLM_MODEL,
+      sttBaseUrl: LOCAL_STT_BASE_URL,
+      sttModel: LOCAL_STT_MODEL || 'whisper-1',
+    },
   });
 });
 
@@ -284,6 +315,219 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
   } catch (err) {
     console.error('[POST /api/chat] error:', err?.message || err);
     res.status(500).json({ error: 'Unable to reach the AI tutor right now. Verify your API key and try again.' });
+  }
+});
+
+// Optional 100% Offline Local LLM model discovery (loopback-only; disabled on Cloud Run)
+app.post('/api/local-llm/models', async (req, res) => {
+  if (!LOCAL_LLM_PROXY_ENABLED) {
+    return res.status(403).json({
+      error: 'Local LLM server proxy is only enabled when running Lectura locally on your computer.',
+    });
+  }
+  try {
+    const baseUrl = String(req.body?.baseUrl || LOCAL_LLM_BASE_URL || DEFAULT_LOCAL_LLM_BASE_URL).trim();
+    const apiKey = String(req.body?.apiKey || LOCAL_LLM_API_KEY || '').trim();
+    const result = await listLocalModels({
+      baseUrl,
+      apiKey,
+      allowLan: LOCAL_LLM_ALLOW_LAN,
+      allowedExplicitBaseUrl: LOCAL_LLM_BASE_URL,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to reach local LLM server.';
+    const status = /Invalid|only connects to localhost|not allowed|must start with/i.test(msg) ? 400 : 502;
+    res.status(status).json({ error: msg });
+  }
+});
+
+// Optional 100% Offline Local LLM text-only streaming chat (loopback-only; disabled on Cloud Run)
+app.post('/api/local-llm/chat', async (req, res) => {
+  if (!LOCAL_LLM_PROXY_ENABLED) {
+    return res.status(403).json({
+      error: 'Local LLM server proxy is only enabled when running Lectura locally on your computer.',
+    });
+  }
+
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  });
+
+  try {
+    const body = req.body || {};
+    const cleanQuestion = String(body.userMessage || '').trim();
+    if (!cleanQuestion) {
+      return res.status(400).json({ error: 'Please provide a question.' });
+    }
+
+    const baseUrl = String(body.baseUrl || LOCAL_LLM_BASE_URL || DEFAULT_LOCAL_LLM_BASE_URL).trim();
+    const model = String(body.model || LOCAL_LLM_MODEL || '').trim();
+    const apiKey = String(body.apiKey || LOCAL_LLM_API_KEY || '').trim();
+    const wantStream = body.stream !== false;
+    const cleanFrame = sanitizeFrameImage(body.frameImage);
+
+    if (!model) {
+      return res.status(400).json({ error: 'Choose a local LLM model in AI Settings first.' });
+    }
+
+    let { messages: chatMessages, hasImage } = buildLocalChatMessages(
+      { ...body, frameImage: cleanFrame },
+      { includeImage: true }
+    );
+    let visionFallbackUsed = false;
+
+    let upstreamResp = await requestLocalChatCompletion({
+      baseUrl,
+      apiKey,
+      model,
+      messages: chatMessages,
+      stream: wantStream,
+      signal: controller.signal,
+      allowLan: LOCAL_LLM_ALLOW_LAN,
+      allowedExplicitBaseUrl: LOCAL_LLM_BASE_URL,
+    });
+
+    if (!upstreamResp.ok && hasImage) {
+      const errText = await upstreamResp.text().catch(() => '');
+      if (isLikelyVisionRejection(upstreamResp.status, errText)) {
+        visionFallbackUsed = true;
+        ({ messages: chatMessages } = buildLocalChatMessages(
+          { ...body, frameImage: null },
+          { includeImage: false }
+        ));
+        upstreamResp = await requestLocalChatCompletion({
+          baseUrl,
+          apiKey,
+          model,
+          messages: chatMessages,
+          stream: wantStream,
+          signal: controller.signal,
+          allowLan: LOCAL_LLM_ALLOW_LAN,
+          allowedExplicitBaseUrl: LOCAL_LLM_BASE_URL,
+        });
+      } else {
+        return res.status(upstreamResp.status >= 400 && upstreamResp.status < 500 ? 400 : 502).json({
+          error: `Local LLM returned HTTP ${upstreamResp.status}${errText ? `: ${errText.slice(0, 220)}` : ''}`,
+        });
+      }
+    }
+
+    if (!upstreamResp.ok) {
+      const errText = await upstreamResp.text().catch(() => '');
+      return res.status(upstreamResp.status >= 400 && upstreamResp.status < 500 ? 400 : 502).json({
+        error: `Local LLM returned HTTP ${upstreamResp.status}${errText ? `: ${errText.slice(0, 220)}` : ''}`,
+      });
+    }
+
+    const upstreamType = String(upstreamResp.headers.get('content-type') || '').toLowerCase();
+    if (wantStream && upstreamType.includes('text/event-stream') && upstreamResp.body) {
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      if (visionFallbackUsed) {
+        res.write(`data: ${JSON.stringify({ lecturaMeta: { visionFallbackUsed: true } })}\n\n`);
+      }
+
+      const reader = upstreamResp.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (res.writableEnded || controller.signal.aborted) break;
+          res.write(Buffer.from(value));
+        }
+      } catch (streamErr) {
+        if (!controller.signal.aborted) {
+          console.warn('[POST /api/local-llm/chat] stream interrupted:', streamErr?.message || streamErr);
+        }
+      } finally {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+      return;
+    }
+
+    const data = await upstreamResp.json();
+    const reply = String(data?.choices?.[0]?.message?.content || data?.message?.content || '').trim();
+    if (!reply) {
+      return res.status(502).json({ error: 'Received an empty response from the local LLM.' });
+    }
+    res.json({ reply, model, visionFallbackUsed, sources: [] });
+  } catch (err) {
+    if (controller.signal.aborted || err?.name === 'AbortError') {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    console.error('[POST /api/local-llm/chat] error:', err?.message || err);
+    const msg = err instanceof Error ? err.message : 'Unable to reach your local LLM server.';
+    const status = /Invalid|only connects to localhost|not allowed|must start with|Choose a local/i.test(msg)
+      ? 400
+      : 502;
+    if (!res.headersSent) {
+      res.status(status).json({ error: msg });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+// Optional 100% Offline Local Whisper chunk transcription (loopback-only; disabled on Cloud Run)
+app.post('/api/local-llm/transcribe-chunk', uploadAudio.single('audio'), async (req, res) => {
+  if (!LOCAL_LLM_PROXY_ENABLED) {
+    return res.status(403).json({
+      error: 'Local Whisper server proxy is only enabled when running Lectura locally on your computer.',
+    });
+  }
+  try {
+    if (!req.file || !req.file.buffer?.length) {
+      return res.status(400).json({ error: 'Missing audio segment.' });
+    }
+    const baseUrl = String(req.body?.sttBaseUrl || LOCAL_STT_BASE_URL || '').trim();
+    if (!baseUrl) {
+      return res.status(400).json({
+        error: 'Configure a local Whisper server URL in AI Settings, or attach an SRT/VTT/TXT transcript.',
+      });
+    }
+    const model = String(req.body?.sttModel || LOCAL_STT_MODEL || 'whisper-1').trim();
+    const apiKey = String(req.body?.apiKey || LOCAL_LLM_API_KEY || '').trim();
+    const chunkStartSec = Math.max(0, Number(req.body?.chunkStartSec || 0));
+    const chunkDurationSec = Math.max(1, Number(req.body?.chunkDurationSec || 120));
+    const mimeType =
+      req.file.mimetype && req.file.mimetype !== 'application/octet-stream'
+        ? req.file.mimetype
+        : 'audio/mpeg';
+
+    const sentences = await transcribeChunkWithLocalWhisper({
+      baseUrl,
+      apiKey,
+      model,
+      audioBuffer: req.file.buffer,
+      fileName: req.file.originalname || 'segment.mp3',
+      mimeType,
+      chunkStartSec,
+      chunkDurationSec,
+      allowLan: LOCAL_LLM_ALLOW_LAN,
+      allowedExplicitBaseUrl: LOCAL_STT_BASE_URL,
+    });
+
+    res.json({ sentences });
+  } catch (err) {
+    console.error('[POST /api/local-llm/transcribe-chunk] error:', err?.message || err);
+    const msg = err instanceof Error ? err.message : 'Local Whisper transcription failed.';
+    const status = /Invalid|only connects to localhost|not allowed|must start with|Configure/i.test(msg) ? 400 : 502;
+    res.status(status).json({ error: msg });
   }
 });
 

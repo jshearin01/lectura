@@ -11,6 +11,8 @@ interface LibraryModalProps {
   activeLectureId: string;
   cachedAudioIds: Set<string>;
   isSignedIn: boolean;
+  isOfflineMode?: boolean;
+  isLocalLibraryMode?: boolean;
   onClose: () => void;
   onSelectLecture: (lecture: LectureRecord) => void;
   onExportLecture: (lecture: LectureRecord) => void;
@@ -27,6 +29,8 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
   activeLectureId,
   cachedAudioIds,
   isSignedIn,
+  isOfflineMode = false,
+  isLocalLibraryMode = false,
   onClose,
   onSelectLecture,
   onExportLecture,
@@ -113,19 +117,23 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
               className="field-label"
               style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}
             >
-              <span>Synced Library ({userLectures.length})</span>
+              <span>
+                {isLocalLibraryMode ? 'On-Device Library' : 'Synced Library'} ({userLectures.length})
+              </span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => {
-                    onClose();
-                    onOpenUpload('podcast');
-                  }}
-                >
-                  <Rss size={14} />
-                  <span>Podcasts</span>
-                </button>
+                {!isOfflineMode && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      onClose();
+                      onOpenUpload('podcast');
+                    }}
+                  >
+                    <Rss size={14} />
+                    <span>Podcasts</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -151,7 +159,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
               </div>
             </div>
 
-            {!isSignedIn && userLectures.length === 0 ? (
+            {!isLocalLibraryMode && !isSignedIn && userLectures.length === 0 ? (
               <div
                 style={{
                   padding: '16px',
@@ -170,7 +178,9 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
               </div>
             ) : userLectures.length === 0 ? (
               <p style={{ margin: '8px 0', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                No uploaded lectures yet. Upload an MP4 video, MP3 audio, or import a .lectura.zip bundle transferred from another device.
+                {isOfflineMode
+                  ? 'No local lectures saved yet. Click Add Media to load a video/audio file with a transcript (.srt, .vtt, .txt, .json), or import a .lectura.zip bundle.'
+                  : 'No uploaded lectures yet. Upload an MP4 video, MP3 audio, or import a .lectura.zip bundle transferred from another device.'}
               </p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

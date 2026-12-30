@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   Maximize2,
+  MessageSquare,
   Mic,
   Minimize2,
   Pause,
@@ -40,6 +41,7 @@ interface VideoPlayerProps {
   threads: QaThreadRecord[];
   activeThreadId: string | null;
   isLiveActive: boolean;
+  isOfflineMode?: boolean;
   transcriptCollapsed: boolean;
   osdFeedback?: { label: string; nonce: number } | null;
   onToggleTranscriptCollapsed: () => void;
@@ -76,6 +78,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   threads,
   activeThreadId,
   isLiveActive,
+  isOfflineMode = false,
   transcriptCollapsed,
   osdFeedback,
   onToggleTranscriptCollapsed,
@@ -465,7 +468,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       : 'Pause video and ask AI tutor in fullscreen (Shortcut: I)'
                   }
                 >
-                  <Mic size={14} />
+                  {isOfflineMode ? <MessageSquare size={14} /> : <Mic size={14} />}
                   <span>
                     {isFullscreenTutorOpen
                       ? isLiveActive
@@ -578,7 +581,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             onClick={onPauseAndAsk}
             title="Pause video and ask the AI tutor with the current frame (Shortcut: I)"
           >
-            <Mic size={16} />
+            {isOfflineMode ? <MessageSquare size={16} /> : <Mic size={16} />}
             <span>{isPlaying ? 'Pause & Ask AI' : isLiveActive ? 'Live Tutor Active' : 'Ask AI at This Moment'}</span>
           </button>
         </div>

@@ -53,16 +53,41 @@ let app: FirebaseApp | null = null;
 let dbInstance: Firestore | null = null;
 let authInstance: Auth | null = null;
 
-if (isFirebaseConfigured && firebaseConfig) {
-  app = initializeApp(firebaseConfig);
-  dbInstance = firebaseConfig.firestoreDatabaseId
-    ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-    : getFirestore(app);
-  authInstance = getAuth(app);
+function isOfflineModeStored(): boolean {
+  try {
+    const raw = window.localStorage.getItem('lectura_ai_settings_v1');
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { provider?: string };
+    return parsed.provider === 'local';
+  } catch {
+    return false;
+  }
 }
 
-export const db = dbInstance as Firestore;
-export const auth = authInstance as Auth;
+export function ensureFirebaseInitialized(): { auth: Auth | null; db: Firestore | null } {
+  if (!isFirebaseConfigured || !firebaseConfig) {
+    return { auth: null, db: null };
+  }
+  if (!app) {
+    app = initializeApp(firebaseConfig);
+    dbInstance = firebaseConfig.firestoreDatabaseId
+      ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+      : getFirestore(app);
+    authInstance = getAuth(app);
+  }
+  return { auth: authInstance, db: dbInstance };
+}
+
+export function getFirebaseAuth(): Auth | null {
+  return ensureFirebaseInitialized().auth;
+}
+
+if (isFirebaseConfigured && firebaseConfig && !isOfflineModeStored()) {
+  ensureFirebaseInitialized();
+}
+
+export const db = dbInstance as unknown as Firestore;
+export const auth = authInstance as unknown as Auth;
 
 export enum OperationType {
   CREATE = 'create',
@@ -92,7 +117,7 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
-  const u = auth?.currentUser;
+  const u = authInstance?.currentUser;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     operationType,
@@ -146,7 +171,8 @@ export interface SignInResult {
 }
 
 export async function signInWithGoogle(): Promise<SignInResult> {
-  if (!isFirebaseConfigured || !auth) {
+  const { auth: activeAuth } = ensureFirebaseInitialized();
+  if (!isFirebaseConfigured || !activeAuth) {
     return {
       user: null,
       errorMessage: 'Cloud sync requires firebase-applet-config.json. See README to connect Firebase.',
@@ -158,7 +184,7 @@ export async function signInWithGoogle(): Promise<SignInResult> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   try {
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(activeAuth, provider);
     return { user: result.user };
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';
@@ -185,8 +211,8 @@ export async function signInWithGoogle(): Promise<SignInResult> {
 }
 
 export async function signOutUser(): Promise<void> {
-  if (!auth) return;
-  await fbSignOut(auth);
+  if (!authInstance) return;
+  await fbSignOut(authInstance);
 }
 
 function tsToMs(val: unknown): number {
@@ -203,7 +229,8 @@ export function subscribeUserLectures(
   onData: (lectures: LectureRecord[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'lectures'), where('ownerId', '==', uid));
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const q = query(collection(activeDb, 'lectures'), where('ownerId', '==', uid));
   return onSnapshot(
     q,
     (snap) => {
@@ -251,7 +278,8 @@ export function subscribeUserThreads(
   onData: (threads: QaThreadRecord[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'qaThreads'), where('ownerId', '==', uid));
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const q = query(collection(activeDb, 'qaThreads'), where('ownerId', '==', uid));
   return onSnapshot(
     q,
     (snap) => {
@@ -308,7 +336,8 @@ export async function createLectureDoc(
     sentences: TranscriptSentence[];
   }
 ): Promise<void> {
-  const ref = doc(db, 'lectures', lecture.id);
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const ref = doc(activeDb, 'lectures', lecture.id);
   const transcriptJson = JSON.stringify(lecture.sentences).slice(0, 699000);
   const cleanTitle = lecture.title.trim().slice(0, 200) || 'Untitled Lecture';
   try {
@@ -336,7 +365,8 @@ export async function updateLectureProgress(
   lastPositionSec: number,
   lastSentenceIndex: number
 ): Promise<void> {
-  const ref = doc(db, 'lectures', lectureId);
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const ref = doc(activeDb, 'lectures', lectureId);
   try {
     await updateDoc(ref, {
       lastPositionSec: Math.max(0, Math.min(43200, Number(lastPositionSec.toFixed(2)))),
@@ -349,7 +379,8 @@ export async function updateLectureProgress(
 }
 
 export async function deleteLectureDoc(lectureId: string): Promise<void> {
-  const ref = doc(db, 'lectures', lectureId);
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const ref = doc(activeDb, 'lectures', lectureId);
   try {
     await deleteDoc(ref);
   } catch (err) {
@@ -373,7 +404,8 @@ export async function saveQaThreadDoc(
   },
   isNew: boolean
 ): Promise<void> {
-  const ref = doc(db, 'qaThreads', thread.id);
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const ref = doc(activeDb, 'qaThreads', thread.id);
   const messagesJson = JSON.stringify(thread.messages).slice(0, 299000);
   const basePayload = {
     title: thread.title.slice(0, 200) || 'Q&A Bookmark',
@@ -409,7 +441,8 @@ export async function saveQaThreadDoc(
 }
 
 export async function deleteQaThreadDoc(threadId: string): Promise<void> {
-  const ref = doc(db, 'qaThreads', threadId);
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const ref = doc(activeDb, 'qaThreads', threadId);
   try {
     await deleteDoc(ref);
   } catch (err) {
@@ -422,7 +455,8 @@ export function subscribeUserPodcastFeeds(
   onData: (feeds: PodcastFeedRecord[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'podcastFeeds'), where('ownerId', '==', uid));
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const q = query(collection(activeDb, 'podcastFeeds'), where('ownerId', '==', uid));
   return onSnapshot(
     q,
     (snap) => {
@@ -475,7 +509,8 @@ export async function createPodcastFeedDoc(
     importedGuids: string[];
   }
 ): Promise<void> {
-  const ref = doc(db, 'podcastFeeds', feed.id);
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const ref = doc(activeDb, 'podcastFeeds', feed.id);
   const safeGuids = feed.importedGuids.slice(-200);
   const importedGuidsJson = JSON.stringify(safeGuids).slice(0, 59000);
   const cleanArt = /^https?:\/\/\S+/i.test(feed.artworkUrl.trim()) ? feed.artworkUrl.trim().slice(0, 1000) : '';
@@ -508,7 +543,8 @@ export async function updatePodcastFeedDoc(
     lastCheckedAtMs?: number;
   }
 ): Promise<void> {
-  const ref = doc(db, 'podcastFeeds', feedId);
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const ref = doc(activeDb, 'podcastFeeds', feedId);
   const payload: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
@@ -534,7 +570,8 @@ export async function updatePodcastFeedDoc(
 }
 
 export async function deletePodcastFeedDoc(feedId: string): Promise<void> {
-  const ref = doc(db, 'podcastFeeds', feedId);
+  const activeDb = ensureFirebaseInitialized().db as Firestore;
+  const ref = doc(activeDb, 'podcastFeeds', feedId);
   try {
     await deleteDoc(ref);
   } catch (err) {

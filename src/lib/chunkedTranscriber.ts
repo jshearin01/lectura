@@ -1,5 +1,6 @@
-import type { TranscriptSentence } from '../types';
+import type { LocalLlmConfig, TranscriptSentence } from '../types';
 import { deleteAudioBlob, getAudioBlob, saveAudioBlob } from './audioCache';
+import { transcribeChunkLocally } from './localLlmClient';
 import { inferMediaMimeType, isVideoBlob } from './mediaUtils';
 import { extractVideoAudioForTranscription } from './mp4AudioExtractor';
 
@@ -399,6 +400,10 @@ export async function runResumableTranscription(params: {
   job: PendingTranscribeJob;
   file: Blob;
   clientApiKey: string;
+  localWhisper?: {
+    config: LocalLlmConfig;
+    useLocalProxy: boolean;
+  } | null;
   signal: AbortSignal;
   onProgress: (progress: TranscriptionProgress, job: PendingTranscribeJob) => void;
   onNeedsApiKey: () => void;
@@ -406,7 +411,7 @@ export async function runResumableTranscription(params: {
   job: PendingTranscribeJob;
   sentences: TranscriptSentence[];
 }> {
-  const { file, clientApiKey, signal, onProgress, onNeedsApiKey } = params;
+  const { file, clientApiKey, localWhisper, signal, onProgress, onNeedsApiKey } = params;
   const job: PendingTranscribeJob = {
     ...params.job,
     completedChunks: { ...params.job.completedChunks },
@@ -456,11 +461,13 @@ export async function runResumableTranscription(params: {
   emitProgress(
     initialDoneCount > 0
       ? `Resuming from segment ${initialDoneCount + 1} of ${totalChunks}...`
-      : totalChunks > 1
-        ? job.isVideoSource
-          ? `Audio track extracted into ${totalChunks} parallel segments — transcribing...`
-          : `Split into ${totalChunks} parallel segments — transcribing...`
-        : 'Transcribing audio track with timestamps...'
+      : localWhisper
+        ? `Transcribing offline via local Whisper (${totalChunks} ${totalChunks === 1 ? 'segment' : 'segments'})...`
+        : totalChunks > 1
+          ? job.isVideoSource
+            ? `Audio track extracted into ${totalChunks} parallel segments — transcribing...`
+            : `Split into ${totalChunks} parallel segments — transcribing...`
+          : 'Transcribing audio track with timestamps...'
   );
 
   let nextQueuePos = 0;
@@ -474,38 +481,52 @@ export async function runResumableTranscription(params: {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
       try {
-        const fd = new FormData();
-        fd.append('audio', slice, `chunk-${chunk.chunkIndex}.${chunkExt}`);
-        fd.append('chunkStartSec', String(chunk.startSec));
-        fd.append('chunkDurationSec', String(chunk.durationSec));
-        if (includeMetadata) fd.append('includeMetadata', 'true');
+        let chunkSentences: TranscriptSentence[] = [];
+        if (localWhisper) {
+          chunkSentences = await transcribeChunkLocally({
+            slice,
+            fileName: `chunk-${chunk.chunkIndex}.${chunkExt}`,
+            chunkStartSec: chunk.startSec,
+            chunkDurationSec: chunk.durationSec,
+            config: localWhisper.config,
+            useLocalProxy: localWhisper.useLocalProxy,
+            signal,
+          });
+        } else {
+          const fd = new FormData();
+          fd.append('audio', slice, `chunk-${chunk.chunkIndex}.${chunkExt}`);
+          fd.append('chunkStartSec', String(chunk.startSec));
+          fd.append('chunkDurationSec', String(chunk.durationSec));
+          if (includeMetadata) fd.append('includeMetadata', 'true');
 
-        const headers: Record<string, string> = {};
-        if (clientApiKey) headers['x-gemini-api-key'] = clientApiKey;
+          const headers: Record<string, string> = {};
+          if (clientApiKey) headers['x-gemini-api-key'] = clientApiKey;
 
-        const resp = await fetch('/api/transcribe-chunk', {
-          method: 'POST',
-          headers,
-          body: fd,
-          signal,
-        });
-        const data = await resp.json();
+          const resp = await fetch('/api/transcribe-chunk', {
+            method: 'POST',
+            headers,
+            body: fd,
+            signal,
+          });
+          const data = await resp.json();
 
-        if (!resp.ok) {
-          if (data?.needsApiKey) {
-            onNeedsApiKey();
-            throw new Error(data.error || 'Gemini API key required.');
+          if (!resp.ok) {
+            if (data?.needsApiKey) {
+              onNeedsApiKey();
+              throw new Error(data.error || 'Gemini API key required.');
+            }
+            throw new Error(data?.error || `Segment ${chunk.chunkIndex + 1} failed.`);
           }
-          throw new Error(data?.error || `Segment ${chunk.chunkIndex + 1} failed.`);
+
+          chunkSentences = Array.isArray(data.sentences) ? data.sentences : [];
+          if (includeMetadata) {
+            if (data.title && !job.title.trim()) job.title = data.title;
+            if (data.speaker && !job.speaker.trim()) job.speaker = data.speaker;
+            if (data.description && !job.description.trim()) job.description = data.description;
+          }
         }
 
-        const chunkSentences: TranscriptSentence[] = Array.isArray(data.sentences) ? data.sentences : [];
         job.completedChunks[String(chunk.chunkIndex)] = chunkSentences;
-        if (includeMetadata) {
-          if (data.title && !job.title.trim()) job.title = data.title;
-          if (data.speaker && !job.speaker.trim()) job.speaker = data.speaker;
-          if (data.description && !job.description.trim()) job.description = data.description;
-        }
         if (chunkSentences.length > 0) {
           latestSentence = chunkSentences[chunkSentences.length - 1].text;
         }
@@ -527,8 +548,8 @@ export async function runResumableTranscription(params: {
     throw lastErr || new Error(`Failed to transcribe segment ${chunk.chunkIndex + 1}.`);
   };
 
-  // Run up to 3 chunks concurrently for fast throughput without overloading rate limits
-  const concurrency = Math.min(3, Math.max(1, pendingIndices.length));
+  // Run sequentially on local Whisper to avoid overloading local CPU/GPU; 3 parallel chunks on Gemini
+  const concurrency = localWhisper ? 1 : Math.min(3, Math.max(1, pendingIndices.length));
   const workers = Array.from({ length: concurrency }, async () => {
     while (!fatalError && !signal.aborted) {
       const pos = nextQueuePos++;

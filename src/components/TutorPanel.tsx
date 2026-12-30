@@ -4,6 +4,7 @@ import {
   BookmarkCheck,
   Camera,
   CameraOff,
+  Cpu,
   ExternalLink,
   Eye,
   EyeOff,
@@ -21,12 +22,14 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from 'lucide-react';
 import type {
   GroundingSource,
   InteractionMode,
   LectureRecord,
+  LocalLlmConfig,
   QaMessage,
   QaThreadRecord,
   SpoilerMode,
@@ -34,6 +37,7 @@ import type {
 } from '../types';
 import type { CapturedVideoFrame } from '../lib/mediaUtils';
 import { formatTime } from '../lib/transcriptParser';
+import { streamLocalLlmChat } from '../lib/localLlmClient';
 import {
   GeminiLiveVoiceEngine,
   type LiveSessionContext,
@@ -50,6 +54,10 @@ interface TutorPanelProps {
   currentSentenceIndex: number;
   isLecturePlaying: boolean;
   isSignedIn: boolean;
+  isOfflineMode: boolean;
+  isLocalLibraryMode: boolean;
+  localLlmConfig: LocalLlmConfig;
+  localLlmProxyAvailable: boolean;
   serverAiConfigured: boolean;
   clientApiKey: string;
   onOpenApiKey: () => void;
@@ -105,6 +113,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   currentSentenceIndex,
   isLecturePlaying,
   isSignedIn,
+  isOfflineMode,
+  isLocalLibraryMode,
+  localLlmConfig,
+  localLlmProxyAvailable,
   serverAiConfigured,
   clientApiKey,
   onOpenApiKey,
@@ -140,6 +152,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const [isFrameLightboxOpen, setIsFrameLightboxOpen] = useState(false);
   const [draftInput, setDraftInput] = useState('');
   const [isSendingChat, setIsSendingChat] = useState(false);
+  const [pendingUserQuestion, setPendingUserQuestion] = useState('');
+  const [localStreamDraft, setLocalStreamDraft] = useState('');
+  const [localIsThinking, setLocalIsThinking] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
@@ -163,21 +178,30 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const liveSourcesRef = useRef<GroundingSource[]>([]);
   const liveResumptionRef = useRef<{ key: string; handle: string; updatedAt: number } | null>(null);
   const prevAutoStartNonceRef = useRef(liveAutoStartNonce);
+  const localChatAbortRef = useRef<AbortController | null>(null);
+  const localStreamLatestRef = useRef('');
+  const visionFallbackNotifiedModelRef = useRef('');
+
+  const effectiveInteractionMode: InteractionMode = isOfflineMode ? 'chat' : interactionMode;
+  const effectiveWebSearch = isOfflineMode ? false : webSearchEnabled;
 
   const currentSentence = lecture.sentences[currentSentenceIndex] || null;
   const isLiveRunning =
-    liveStatus === 'connecting' ||
-    liveStatus === 'reconnecting' ||
-    liveStatus === 'listening' ||
-    liveStatus === 'speaking';
-  const aiReady = serverAiConfigured || Boolean(clientApiKey);
+    !isOfflineMode &&
+    (liveStatus === 'connecting' ||
+      liveStatus === 'reconnecting' ||
+      liveStatus === 'listening' ||
+      liveStatus === 'speaking');
+  const aiReady = isOfflineMode
+    ? Boolean(localLlmConfig.baseUrl.trim() && localLlmConfig.model.trim())
+    : serverAiConfigured || Boolean(clientApiKey);
 
   const priorThreadsSummary = threads
     .slice(0, 6)
     .map((t) => `- At Sentence #${t.anchorSentenceIndex + 1} (${formatTime(t.anchorTimeSec)}): "${t.title}"`)
     .join('\n');
 
-  const sessionScopeKey = `${lecture.id}:${spoilerMode}:${tutorStyle}:${webSearchEnabled ? '1' : '0'}`;
+  const sessionScopeKey = `${lecture.id}:${spoilerMode}:${tutorStyle}:${effectiveWebSearch ? '1' : '0'}`;
   const prevThreadIdRef = useRef<string | null>(activeThreadId);
 
   useEffect(() => {
@@ -200,7 +224,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     currentSentenceIndex,
     spoilerMode,
     tutorStyle,
-    webSearchEnabled,
+    webSearchEnabled: effectiveWebSearch,
     activeMessages,
     priorThreadsSummary,
     clientApiKey,
@@ -217,7 +241,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     currentSentenceIndex,
     spoilerMode,
     tutorStyle,
-    webSearchEnabled,
+    webSearchEnabled: effectiveWebSearch,
     activeMessages,
     priorThreadsSummary,
     clientApiKey,
@@ -228,27 +252,52 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [activeMessages.length, liveInputDraft, liveOutputDraft, isSendingChat]);
+  }, [activeMessages.length, liveInputDraft, liveOutputDraft, localStreamDraft, pendingUserQuestion, isSendingChat]);
 
   useEffect(() => {
     onLiveActiveChange(isLiveRunning);
   }, [isLiveRunning, onLiveActiveChange]);
 
-  // Clean up voice resources on unmount or lecture change
+  // Clean up voice & streaming resources on unmount or lecture change
   useEffect(() => {
     liveResumptionRef.current = null;
     return () => {
       liveEngineRef.current?.stop(false);
+      localChatAbortRef.current?.abort();
+      localChatAbortRef.current = null;
       stopTtsPlayback();
     };
   }, [lecture.id]);
 
-  // Auto-start Live Voice if parent triggered Pause & Ask while in Live mode
+  // Immediately stop Live Voice, TTS, and voice recording if user switches to 100% Offline text-only mode
+  useEffect(() => {
+    if (!isOfflineMode) return;
+    if (liveEngineRef.current) {
+      liveEngineRef.current.stop(true);
+      liveEngineRef.current = null;
+    }
+    setLiveStatus('idle');
+    setLiveMuted(false);
+    setLiveError(null);
+    setLiveInputDraft('');
+    setLiveOutputDraft('');
+    if (speechRecRef.current) {
+      speechRecRef.current.stop();
+      speechRecRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecordingVoice(false);
+    stopTtsPlayback();
+  }, [isOfflineMode]);
+
+  // Auto-start Live Voice if parent triggered Pause & Ask while in Live mode (Cloud mode only)
   useEffect(() => {
     if (liveAutoStartNonce > prevAutoStartNonceRef.current) {
       prevAutoStartNonceRef.current = liveAutoStartNonce;
       setPanelTab('active');
-      if (interactionMode === 'live' && !isLiveRunning && aiReady) {
+      if (!isOfflineMode && effectiveInteractionMode === 'live' && !isLiveRunning && aiReady) {
         void startLiveVoice();
       }
     }
@@ -535,6 +584,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     }
   };
 
+  const stopLocalGeneration = () => {
+    localChatAbortRef.current?.abort();
+  };
+
   const sendChatQuestion = async (questionText: string, forceSpeak = false) => {
     const trimmed = questionText.trim();
     if (!trimmed || isSendingChat) return;
@@ -551,7 +604,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     const activeFrame =
       isVideo && includeVideoFrame ? onCaptureVideoFrame() || capturedFrame : null;
 
-    if (interactionMode === 'live' && isLiveRunning && liveEngineRef.current) {
+    if (!isOfflineMode && effectiveInteractionMode === 'live' && isLiveRunning && liveEngineRef.current) {
       if (activeFrame) {
         liveEngineRef.current.sendVideoFrame(activeFrame.base64, activeFrame.mimeType);
       }
@@ -562,6 +615,11 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     }
 
     setIsSendingChat(true);
+    setPendingUserQuestion(trimmed);
+    setLocalStreamDraft('');
+    setLocalIsThinking(false);
+    localStreamLatestRef.current = '';
+
     const userMsg: QaMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
@@ -569,6 +627,84 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       mode: 'chat',
       createdAt: Date.now(),
     };
+
+    if (isOfflineMode) {
+      localChatAbortRef.current?.abort();
+      const controller = new AbortController();
+      localChatAbortRef.current = controller;
+
+      try {
+        const result = await streamLocalLlmChat({
+          config: localLlmConfig,
+          useLocalProxy: localLlmProxyAvailable,
+          lectureTitle: lecture.title,
+          speaker: lecture.speaker,
+          sentences: lecture.sentences,
+          currentSentenceIndex,
+          currentTimeSec,
+          spoilerMode,
+          tutorStyle,
+          isVideo,
+          frameImage: activeFrame
+            ? { data: activeFrame.base64, mimeType: activeFrame.mimeType }
+            : null,
+          priorThreadsSummary,
+          messages: activeMessages,
+          userMessage: trimmed,
+          signal: controller.signal,
+          onToken: (visibleText, isThinking) => {
+            localStreamLatestRef.current = visibleText;
+            setLocalStreamDraft(visibleText);
+            setLocalIsThinking(isThinking);
+          },
+        });
+
+        const assistantMsg: QaMessage = {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          text: result.reply,
+          mode: 'chat',
+          createdAt: Date.now(),
+        };
+
+        await onAppendMessages([userMsg, assistantMsg], 'chat');
+
+        if (
+          result.visionFallbackUsed &&
+          visionFallbackNotifiedModelRef.current !== localLlmConfig.model
+        ) {
+          visionFallbackNotifiedModelRef.current = localLlmConfig.model;
+          onNotify(
+            'This local model is text-only — answered using the transcript. Toggle Screen: Off to skip frame capture.'
+          );
+        }
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          const partial = localStreamLatestRef.current.trim();
+          if (partial) {
+            const partialMsg: QaMessage = {
+              id: `a-${Date.now()}`,
+              role: 'assistant',
+              text: partial,
+              mode: 'chat',
+              createdAt: Date.now(),
+            };
+            await onAppendMessages([userMsg, partialMsg], 'chat');
+          }
+        } else {
+          onNotify(
+            err instanceof Error ? err.message : 'Unable to reach your local LLM server.'
+          );
+        }
+      } finally {
+        localChatAbortRef.current = null;
+        setPendingUserQuestion('');
+        setLocalStreamDraft('');
+        setLocalIsThinking(false);
+        setIsSendingChat(false);
+      }
+      return;
+    }
 
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -584,7 +720,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           currentTimeSec,
           spoilerMode,
           tutorStyle,
-          webSearchEnabled,
+          webSearchEnabled: effectiveWebSearch,
           isVideo,
           frameImage: activeFrame
             ? { data: activeFrame.base64, mimeType: activeFrame.mimeType }
@@ -618,6 +754,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : 'Unable to reach tutor.');
     } finally {
+      setPendingUserQuestion('');
       setIsSendingChat(false);
     }
   };
@@ -748,11 +885,18 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     if (isLiveRunning) {
       await stopLiveVoice();
     }
+    if (localChatAbortRef.current) {
+      localChatAbortRef.current.abort();
+    }
     stopTtsPlayback();
     onResumeLecture();
   };
 
   const orbScale = 1 + Math.max(audioLevels.input, audioLevels.output) * 0.42;
+  const shortLocalModel =
+    localLlmConfig.model.length > 20
+      ? `${localLlmConfig.model.slice(0, 19)}…`
+      : localLlmConfig.model;
 
   return (
     <aside className="tutor-column" aria-label="AI Lecture Tutor">
@@ -765,7 +909,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               · {spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full'} ·{' '}
               {tutorStyle === 'concise' ? 'Concise' : tutorStyle === 'socratic' ? 'Socratic' : 'Deep'}
               {isVideo && includeVideoFrame ? ' · Screen' : ''}
-              {webSearchEnabled ? ' · Web' : ''}
+              {isOfflineMode ? ' · Local' : effectiveWebSearch ? ' · Web' : ''}
             </span>
           </span>
 
@@ -833,7 +977,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 <span>Screen frame shared · {formatTime(capturedFrame.capturedAtSec)}</span>
               </span>
               <span className="frame-context-sub">
-                AI can read slides, equations, code &amp; diagrams
+                {isOfflineMode
+                  ? 'Shared with vision-capable local models (text models auto-fallback)'
+                  : 'AI can read slides, equations, code & diagrams'}
               </span>
             </div>
             <button
@@ -905,52 +1051,56 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             </button>
           )}
 
-          <button
-            id="btn-toggle-web-search"
-            type="button"
-            className={`web-search-toggle ${webSearchEnabled ? 'active' : ''}`}
-            onClick={handleToggleWebSearch}
-            aria-pressed={webSearchEnabled}
-            title={
-              webSearchEnabled
-                ? 'Live Voice and Chat can search Google for external facts & background context'
-                : 'Allow Live Voice and Chat to optionally search Google for outside context'
-            }
-          >
-            <Globe size={13} />
-            <span>Web Search: {webSearchEnabled ? 'On' : 'Off'}</span>
-          </button>
+          {!isOfflineMode && (
+            <button
+              id="btn-toggle-web-search"
+              type="button"
+              className={`web-search-toggle ${effectiveWebSearch ? 'active' : ''}`}
+              onClick={handleToggleWebSearch}
+              aria-pressed={effectiveWebSearch}
+              title={
+                effectiveWebSearch
+                  ? 'Live Voice and Chat can search Google for external facts & background context'
+                  : 'Allow Live Voice and Chat to optionally search Google for outside context'
+              }
+            >
+              <Globe size={13} />
+              <span>Web Search: {effectiveWebSearch ? 'On' : 'Off'}</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* Mode Switcher */}
       <div className="tutor-mode-bar">
         <div className="mode-tabs">
-          <button
-            id="btn-mode-live"
-            type="button"
-            className={`mode-tab ${panelTab === 'active' && interactionMode === 'live' ? 'active' : ''}`}
-            onClick={() => {
-              setPanelTab('active');
-              onInteractionModeChange('live');
-            }}
-          >
-            <Radio size={14} />
-            <span>Live Voice</span>
-          </button>
+          {!isOfflineMode && (
+            <button
+              id="btn-mode-live"
+              type="button"
+              className={`mode-tab ${panelTab === 'active' && effectiveInteractionMode === 'live' ? 'active' : ''}`}
+              onClick={() => {
+                setPanelTab('active');
+                onInteractionModeChange('live');
+              }}
+            >
+              <Radio size={14} />
+              <span>Live Voice</span>
+            </button>
+          )}
 
           <button
             id="btn-mode-chat"
             type="button"
-            className={`mode-tab ${panelTab === 'active' && interactionMode === 'chat' ? 'active' : ''}`}
+            className={`mode-tab ${panelTab === 'active' && effectiveInteractionMode === 'chat' ? 'active' : ''}`}
             onClick={() => {
               if (isLiveRunning) void stopLiveVoice();
               setPanelTab('active');
-              onInteractionModeChange('chat');
+              if (!isOfflineMode) onInteractionModeChange('chat');
             }}
           >
             <MessageSquare size={14} />
-            <span>Voice &amp; Text</span>
+            <span>{isOfflineMode ? 'Text Chat' : 'Voice & Text'}</span>
           </button>
 
           <button
@@ -962,21 +1112,36 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             <History size={14} />
             <span>Q&amp;As ({threads.length})</span>
           </button>
+
+          {isOfflineMode && (
+            <button
+              id="btn-tutor-local-badge"
+              type="button"
+              className="local-model-pill"
+              onClick={onOpenApiKey}
+              title="100% Offline Local LLM (Text Only) — click to change model or switch back to Cloud AI"
+            >
+              <Cpu size={12} />
+              <span>{shortLocalModel || 'Select model'}</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* On-device API Key prompt when server-side secret is not mounted */}
+      {/* On-device API Key / Local LLM prompt when AI is not yet configured */}
       {!aiReady && (
         <div className="resume-banner" style={{ background: 'var(--amber-soft)', borderBottomColor: '#ecd9b5' }}>
           <span className="resume-banner-text" style={{ color: '#5c3b07' }}>
-            Add your free Gemini API key to activate Live Voice &amp; Tutor.
+            {isOfflineMode
+              ? 'Choose a local LLM model (Ollama, LM Studio, or llama.cpp) to start offline text tutoring.'
+              : 'Add your free Gemini API key to activate Live Voice & Tutor.'}
           </span>
           <button
             type="button"
             className="btn btn-primary btn-sm"
             onClick={onOpenApiKey}
           >
-            Set AI Key
+            {isOfflineMode ? 'Configure Local LLM' : 'Set AI Key'}
           </button>
         </div>
       )}
@@ -994,7 +1159,13 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => void onSaveCurrentThread()}
-                title={isSignedIn ? 'Save Q&A marker' : 'Sign in with Google to save Q&A marker'}
+                title={
+                  isLocalLibraryMode
+                    ? 'Save Q&A marker on this device'
+                    : isSignedIn
+                      ? 'Save Q&A marker'
+                      : 'Sign in with Google to save Q&A marker'
+                }
               >
                 <Bookmark size={14} />
                 <span>Save</span>
@@ -1011,7 +1182,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   fontWeight: 600,
                 }}
               >
-                <BookmarkCheck size={14} /> <span className="hide-mobile">Synced</span>
+                <BookmarkCheck size={14} />{' '}
+                <span className="hide-mobile">{isLocalLibraryMode ? 'Saved' : 'Synced'}</span>
               </span>
             )}
             <button
@@ -1033,7 +1205,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             <div className="empty-tutor-state">
               <p className="empty-tutor-title">No saved Q&amp;A markers yet</p>
               <p className="empty-tutor-sub">
-                Pause anywhere in the lecture and ask a question. Your synced Q&amp;As appear as timeline markers here.
+                {isLocalLibraryMode
+                  ? 'Pause anywhere in the lecture and ask a question. Your Q&As automatically save locally on this device and appear as timeline markers here.'
+                  : 'Pause anywhere in the lecture and ask a question. Your synced Q&As appear as timeline markers here.'}
               </p>
             </div>
           ) : (
@@ -1086,8 +1260,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
         </div>
       ) : (
         <>
-          {/* Live Voice Controls Stage (auto-compacts on mobile when conversation messages exist) */}
-          {interactionMode === 'live' && (
+          {/* Live Voice Controls Stage (Cloud mode only; completely hidden in 100% Offline text-only mode) */}
+          {!isOfflineMode && effectiveInteractionMode === 'live' && (
             <div className={`live-stage ${activeMessages.length > 0 || liveInputDraft || liveOutputDraft ? 'has-messages' : ''}`}>
               <div className="voice-orb-wrap">
                 <div
@@ -1131,10 +1305,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   {liveError ? (
                     <span style={{ color: 'var(--danger)' }}>{liveError}</span>
                   ) : isLiveRunning ? (
-                    `Anchored at S#${currentSentenceIndex + 1} (${spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full Context'}${isVideo && includeVideoFrame ? ' · Screen Shared' : ''}${webSearchEnabled ? ' · Web Search' : ''})`
+                    `Anchored at S#${currentSentenceIndex + 1} (${spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full Context'}${isVideo && includeVideoFrame ? ' · Screen Shared' : ''}${effectiveWebSearch ? ' · Web Search' : ''})`
                   ) : isVideo && includeVideoFrame ? (
                     'Hands-free voice Q&A — tutor sees your paused video frame.'
-                  ) : webSearchEnabled ? (
+                  ) : effectiveWebSearch ? (
                     'Hands-free voice Q&A with live Google Search grounding.'
                   ) : (
                     'Hands-free voice Q&A anchored to your exact timestamp.'
@@ -1169,8 +1343,14 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
           {/* Conversation Messages Feed */}
           <div className="messages-scroll" role="log" aria-live="polite">
-            {activeMessages.length === 0 && !liveInputDraft && !liveOutputDraft ? (
+            {activeMessages.length === 0 && !liveInputDraft && !liveOutputDraft && !pendingUserQuestion ? (
               <div className="empty-tutor-state">
+                {isOfflineMode && (
+                  <div className="offline-empty-pill">
+                    <WifiOff size={12} />
+                    <span>100% Offline · Text Only{localLlmConfig.model ? ` · ${localLlmConfig.model}` : ''}</span>
+                  </div>
+                )}
                 <p className="empty-tutor-title">
                   Ask anything about Sentence #{lecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0}
                 </p>
@@ -1220,8 +1400,14 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                       </div>
                     )}
                     <div className="msg-footer">
-                      <span>{msg.role === 'user' ? 'You' : 'Lectura Tutor'}</span>
-                      {msg.role === 'assistant' && (
+                      <span>
+                        {msg.role === 'user'
+                          ? 'You'
+                          : isOfflineMode
+                            ? `Local Tutor${shortLocalModel ? ` · ${shortLocalModel}` : ''}`
+                            : 'Lectura Tutor'}
+                      </span>
+                      {msg.role === 'assistant' && !isOfflineMode && (
                         <button
                           type="button"
                           className="speak-mini-btn"
@@ -1237,6 +1423,15 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                     </div>
                   </div>
                 ))}
+
+                {pendingUserQuestion && isSendingChat && (
+                  <div className="msg-bubble user">
+                    <div>{pendingUserQuestion}</div>
+                    <div className="msg-footer">
+                      <span>You</span>
+                    </div>
+                  </div>
+                )}
 
                 {liveInputDraft && (
                   <div className="msg-bubble user streaming">
@@ -1258,7 +1453,20 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
                 {isSendingChat && (
                   <div className="msg-bubble assistant streaming">
-                    Thinking through Sentence #{currentSentenceIndex + 1}...
+                    <div>
+                      {localStreamDraft
+                        ? localStreamDraft
+                        : localIsThinking
+                          ? `Reasoning locally (${shortLocalModel || 'Local LLM'})...`
+                          : isOfflineMode
+                            ? `Generating locally for Sentence #${currentSentenceIndex + 1}...`
+                            : `Thinking through Sentence #${currentSentenceIndex + 1}...`}
+                    </div>
+                    {isOfflineMode && localStreamDraft && (
+                      <div className="msg-footer">
+                        <span>Streaming from {shortLocalModel || 'local model'}...</span>
+                      </div>
+                    )}
                   </div>
                 )}
               </>
@@ -1266,9 +1474,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Composer Area (Turn-based Voice + Text, or Live text inject) */}
+          {/* Composer Area (Turn-based Voice + Text, Live text inject, or Offline Text-Only) */}
           <div className="composer-area">
-            {interactionMode === 'chat' && (
+            {!isOfflineMode && effectiveInteractionMode === 'chat' && (
               <div className="composer-meta-row">
                 <label className="toggle-inline">
                   <input
@@ -1302,7 +1510,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 void sendChatQuestion(draftInput);
               }}
             >
-              {interactionMode === 'chat' && (
+              {!isOfflineMode && effectiveInteractionMode === 'chat' && (
                 <button
                   id="btn-turn-mic"
                   type="button"
@@ -1323,7 +1531,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 placeholder={
                   isTranscribingVoice
                     ? 'Transcribing your voice...'
-                    : interactionMode === 'live' && isLiveRunning
+                    : !isOfflineMode && effectiveInteractionMode === 'live' && isLiveRunning
                       ? 'Or type a term/question into the live call...'
                       : `Ask about Sentence #${lecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0}...`
                 }
@@ -1337,15 +1545,28 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 }}
               />
 
-              <button
-                id="btn-send-question"
-                type="submit"
-                className="send-btn"
-                disabled={!draftInput.trim() || isSendingChat}
-                aria-label="Send question"
-              >
-                <Send size={18} />
-              </button>
+              {isOfflineMode && isSendingChat ? (
+                <button
+                  id="btn-stop-generation"
+                  type="button"
+                  className="send-btn stop-btn"
+                  onClick={stopLocalGeneration}
+                  aria-label="Stop generating"
+                  title="Stop local model generation"
+                >
+                  <Square size={16} />
+                </button>
+              ) : (
+                <button
+                  id="btn-send-question"
+                  type="submit"
+                  className="send-btn"
+                  disabled={!draftInput.trim() || isSendingChat}
+                  aria-label="Send question"
+                >
+                  <Send size={18} />
+                </button>
+              )}
             </form>
           </div>
         </>

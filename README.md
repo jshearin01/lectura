@@ -60,6 +60,9 @@ Lectura follows your video or audio sentence by sentence—and automatically cap
 - **Podcast RSS Feeds & Auto-Download/Transcribe:** Search by podcast name or paste any public/private RSS feed URL, subscribe with optional auto-check for new episodes, stream episodes directly to your device, import Podcasting 2.0 `<podcast:transcript>` files instantly when present, or auto-transcribe via Lectura's parallel chunked transcriber.
 - **Drag-and-Drop Uploads, Fast Resumable Transcription & Script Import:** Drag and drop video, audio, transcripts, or `.lectura.zip` bundles directly onto the uploader. Long recordings transcribe in parallel with live percentage/ETA progress and checkpoint resume across refreshes—or attach an existing script to skip transcription entirely.
 - **Easy Transfer Between Devices + Cloud Sync:** Sync transcripts, subscribed podcast feeds, playback progress, and timeline Q&A bookmarks via Google Sign-In, or export/import a single packaged `.lectura.zip` file to move a recording and transcript between devices.
+- **Optional 100% Offline Mode with a Local LLM (Text Only):**
+  - By default Lectura runs with Gemini Cloud AI (Live Voice, TTS, Web Search, Cloud Sync). At any time, click **AI Mode / Set AI Key** in the header and switch to **Local LLM (Offline)** to run 100% offline against **Ollama**, **LM Studio**, **llama.cpp**, or any local OpenAI-compatible server on your computer.
+  - Streaming text-only Q&A (no voice-to-voice, mic, TTS, Web Search, or Firebase calls), automatic model discovery, strict No-Spoilers transcript withholding, local context window budgeting, optional vision-model slide reading (with automatic text-only fallback), and full on-device storage for lectures and Q&A bookmarks.
 - **Auto-Resume on Refresh / Reopen:** Remembers your last played lecture, exact timestamp, playback speed, and tutor preferences automatically.
 
 ---
@@ -84,6 +87,19 @@ GEMINI_API_KEY="your-gemini-api-key" npm start
 Open **http://localhost:8080** — the bundled spoken demo lecture works immediately, or click **Upload / Import** to drop in any MP4 video or MP3 audio lecture!
 
 > **Optional Cloud Sync (Firebase Auth + Firestore):** To enable Google Sign-In and cross-device sync for transcripts and timeline Q&A markers, copy `firebase-applet-config.example.json` to `firebase-applet-config.json` with your Firebase Web App credentials and rebuild (`npm run build`). Without it, the app still runs cleanly in demo / on-device mode.
+
+### Optional: 100% Offline Mode with a Local LLM (Text Only)
+
+You can run Lectura completely offline with zero API keys or internet access using a local model on your computer (default behavior remains Gemini Cloud AI unless you opt in):
+
+1. Start your local LLM server (for example, `ollama serve` with `ollama pull llama3.2` or `ollama pull gemma3`, LM Studio's Local Server on port `1234`, or `llama-server` on port `8081`).
+2. Start Lectura locally without any Gemini key:
+   ```bash
+   npm start
+   ```
+   *(Or boot directly into Offline Mode via env vars: `LECTURA_OFFLINE=true LOCAL_LLM_MODEL="llama3.2" npm start`)*
+3. Open **http://localhost:8080**, click **Set AI Key** (or **AI Mode**), choose **Local LLM (Offline)**, pick a preset (**Ollama**, **LM Studio**, or **llama.cpp**), click **Load Models**, select your model, and click **Use 100% Offline Mode**.
+4. Add local audio/video files with an `.srt`, `.vtt`, `.txt`, `.md`, or `.json` transcript (or import a `.lectura.zip` bundle, or optionally point **Advanced → Local Whisper URL** at a local OpenAI-compatible Whisper server like `speaches` or `whisper.cpp`). Everything—including Q&A timeline bookmarks—stays 100% on your machine.
 
 ---
 
