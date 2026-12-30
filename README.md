@@ -88,18 +88,91 @@ Open **http://localhost:8080** — the bundled spoken demo lecture works immedia
 
 > **Optional Cloud Sync (Firebase Auth + Firestore):** To enable Google Sign-In and cross-device sync for transcripts and timeline Q&A markers, copy `firebase-applet-config.example.json` to `firebase-applet-config.json` with your Firebase Web App credentials and rebuild (`npm run build`). Without it, the app still runs cleanly in demo / on-device mode.
 
-### Optional: 100% Offline Mode with a Local LLM (Text Only)
+---
 
-You can run Lectura completely offline with zero API keys or internet access using a local model on your computer (default behavior remains Gemini Cloud AI unless you opt in):
+## 100% Offline Mode Guide (Local LLM, Text Only)
 
-1. Start your local LLM server (for example, `ollama serve` with `ollama pull llama3.2` or `ollama pull gemma3`, LM Studio's Local Server on port `1234`, or `llama-server` on port `8081`).
-2. Start Lectura locally without any Gemini key:
-   ```bash
-   npm start
-   ```
-   *(Or boot directly into Offline Mode via env vars: `LECTURA_OFFLINE=true LOCAL_LLM_MODEL="llama3.2" npm start`)*
-3. Open **http://localhost:8080**, click **Set AI Key** (or **AI Mode**), choose **Local LLM (Offline)**, pick a preset (**Ollama**, **LM Studio**, or **llama.cpp**), click **Load Models**, select your model, and click **Use 100% Offline Mode**.
-4. Add local audio/video files with an `.srt`, `.vtt`, `.txt`, `.md`, or `.json` transcript (or import a `.lectura.zip` bundle, or optionally point **Advanced → Local Whisper URL** at a local OpenAI-compatible Whisper server like `speaches` or `whisper.cpp`). Everything—including Q&A timeline bookmarks—stays 100% on your machine.
+By default, Lectura uses **Cloud AI (Gemini)** with Live Voice, TTS, Web Search, and optional Firebase Cloud Sync. Whenever you want to study with **zero internet access, zero API keys, and zero cloud calls**, you can switch to **Local LLM (Offline)** mode using a model running on your own computer.
+
+### What Changes in Offline Mode
+- **Text-only streaming Q&A:** Streams responses directly from your local model (with a **Stop** button and automatic `<think>...</think>` stripping for reasoning models like DeepSeek-R1 or Qwen3). Live Voice, mic input, TTS, Web Search, Podcast RSS feeds, and Firebase Cloud Sync are all turned off.
+- **Strict No-Spoilers & Local Context Budgeting:** In **No Spoilers** mode, upcoming sentences are withheld from the prompt completely so smaller local models cannot accidentally spoil later sections. You can tune the transcript window (**Compact**, **Balanced**, **Large**, or **Full**) to match your model's context size.
+- **100% On-Device Storage:** Uploaded lectures, media files (`IndexedDB`), playback position, and timeline Q&A bookmarks (`localStorage`) stay strictly on your machine and can still be exported/imported as `.lectura.zip` bundles.
+- **Optional Video Slide Vision:** Vision-capable local models (such as `gemma3`, `qwen2.5vl`, or `llava`) can read paused video frames; text-only models automatically fall back to the transcript.
+
+---
+
+### Option A: Run 100% Offline Locally (Recommended — Zero CORS, Airplane-Mode Ready)
+
+Running Lectura's local server on your computer proxies requests to your local LLM on `localhost` with zero browser CORS configuration and works in Chrome, Firefox, and Safari even with Wi-Fi turned off.
+
+#### 1. Start a Local LLM Server
+
+Pick any OpenAI-compatible local model runner:
+
+- **Ollama** (default port `11434`):
+  ```bash
+  ollama pull llama3.2      # or gemma3 / qwen2.5:7b
+  ollama serve
+  ```
+- **LM Studio** (default port `1234`):
+  1. Download and load a model in LM Studio.
+  2. Open the **Developer** tab and click **Start Server** (`http://localhost:1234/v1`).
+- **llama.cpp (`llama-server`)** (use port `8081` so it doesn't collide with Lectura's `8080`):
+  ```bash
+  llama-server -m /path/to/model.gguf --port 8081
+  ```
+
+#### 2. Start Lectura Locally (No API Key Required)
+
+```bash
+git clone https://github.com/jshearin01/lectura.git
+cd lectura
+npm install
+npm run build
+npm start
+```
+
+*(Optional: boot directly into Offline Mode with environment variables—no UI click needed:)*
+```bash
+LECTURA_OFFLINE=true LOCAL_LLM_BASE_URL="http://localhost:11434/v1" LOCAL_LLM_MODEL="llama3.2" npm start
+```
+
+#### 3. Enable Offline Mode in Lectura
+
+1. Open **http://localhost:8080**.
+2. Click **Set AI Key** (or **AI Mode**) in the top-right header.
+3. Select **Local LLM (Offline)**.
+4. Click a preset (**Ollama**, **LM Studio**, or **llama.cpp**), or enter your custom `http://localhost:<port>/v1` URL.
+5. Click **Load Models**, pick your model from the dropdown (or type its exact name), and choose a **Transcript Context Window** (**Balanced** works well for most 8K–16K models).
+6. Click **Use 100% Offline Mode**.
+
+The header will switch to **Offline · `<model>`** and your preference will persist across refreshes. To return to the default Gemini experience at any time, click the **Offline** pill in the header → **Cloud AI (Gemini)** → **Switch to Cloud AI (Default)**.
+
+---
+
+### Option B: Use the Hosted App / Installed PWA with a Local LLM
+
+If you use the hosted Cloud Run URL (or installed PWA) in Chrome or Firefox and want to talk to a local LLM running on your laptop without running `npm start`, enable CORS on your local LLM server:
+
+- **Ollama:**
+  ```bash
+  OLLAMA_ORIGINS="*" ollama serve
+  ```
+- **LM Studio:** Enable **CORS** in the Local Server settings panel before starting the server.
+- Then open **AI Mode / Set AI Key** → **Local LLM (Offline)** → enter `http://localhost:11434/v1` (or `http://localhost:1234/v1`) → **Load Models** → **Use 100% Offline Mode**.
+
+> **Note:** For Safari or guaranteed zero-CORS airplane-mode use, use **Option A** (`npm start` locally).
+
+---
+
+### Adding Lectures & Transcripts Offline
+
+When in Offline Mode, click **Upload / Import** to add local recordings:
+
+1. **Audio/Video + Existing Transcript (Fastest):** Drop an MP4/WebM/MOV video or MP3/M4A/WAV audio file along with an `.srt`, `.vtt`, `.txt`, `.md`, or `.json` transcript (the modal defaults to **Attach / Paste** while offline).
+2. **Portable Bundles:** Import any `.lectura.zip` bundle exported from another device to restore media, synced sentences, and Q&A markers in one click.
+3. **Optional Local Whisper Auto-Transcription:** If you run a local OpenAI-compatible Whisper server (such as `speaches`, `faster-whisper-server`, or `whisper.cpp` exposing `/v1/audio/transcriptions`), open **AI Mode → Local LLM (Offline) → Advanced** and enter your **Local Whisper URL** (e.g. `http://localhost:8000/v1`) and model name (`whisper-1`). Lectura will then auto-transcribe local recordings completely offline.
 
 ---
 
