@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bookmark,
   BookmarkCheck,
@@ -43,6 +43,7 @@ import {
   type LiveSessionContext,
   type LiveStatus,
 } from '../lib/liveAudioEngine';
+import { RichMarkdown } from './RichMarkdown';
 
 interface TutorPanelProps {
   lecture: LectureRecord;
@@ -65,6 +66,7 @@ interface TutorPanelProps {
   tutorStyle: TutorStyle;
   interactionMode: InteractionMode;
   webSearchEnabled: boolean;
+  tutorVoiceEnabled: boolean;
   activeMessages: QaMessage[];
   activeThreadId: string | null;
   activeThreadSaved: boolean;
@@ -75,6 +77,7 @@ interface TutorPanelProps {
   onTutorStyleChange: (style: TutorStyle) => void;
   onInteractionModeChange: (mode: InteractionMode) => void;
   onWebSearchEnabledChange: (enabled: boolean) => void;
+  onTutorVoiceEnabledChange: (enabled: boolean) => void;
   onIncludeVideoFrameChange: (enabled: boolean) => void;
   onCaptureVideoFrame: () => CapturedVideoFrame | null;
   onCloseFullscreenTutor?: () => void;
@@ -124,6 +127,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   tutorStyle,
   interactionMode,
   webSearchEnabled,
+  tutorVoiceEnabled,
   activeMessages,
   activeThreadId,
   activeThreadSaved,
@@ -134,6 +138,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   onTutorStyleChange,
   onInteractionModeChange,
   onWebSearchEnabledChange,
+  onTutorVoiceEnabledChange,
   onIncludeVideoFrameChange,
   onCaptureVideoFrame,
   onCloseFullscreenTutor,
@@ -155,7 +160,6 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const [pendingUserQuestion, setPendingUserQuestion] = useState('');
   const [localStreamDraft, setLocalStreamDraft] = useState('');
   const [localIsThinking, setLocalIsThinking] = useState(false);
-  const [autoSpeak, setAutoSpeak] = useState(true);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [isTranscribingVoice, setIsTranscribingVoice] = useState(false);
@@ -167,6 +171,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const [audioLevels, setAudioLevels] = useState({ input: 0, output: 0 });
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const tutorVoiceEnabledRef = useRef(tutorVoiceEnabled);
+  tutorVoiceEnabledRef.current = tutorVoiceEnabled;
+  const ttsTokenRef = useRef(0);
+  const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsUrlRef = useRef<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -297,7 +305,13 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     if (liveAutoStartNonce > prevAutoStartNonceRef.current) {
       prevAutoStartNonceRef.current = liveAutoStartNonce;
       setPanelTab('active');
-      if (!isOfflineMode && effectiveInteractionMode === 'live' && !isLiveRunning && aiReady) {
+      if (
+        !isOfflineMode &&
+        tutorVoiceEnabledRef.current &&
+        effectiveInteractionMode === 'live' &&
+        !isLiveRunning &&
+        aiReady
+      ) {
         void startLiveVoice();
       }
     }
@@ -310,10 +324,23 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     }
   }, [capturedFrame?.capturedAtSec, isVideo, includeVideoFrame, isLiveRunning]);
 
-  const stopTtsPlayback = () => {
+  const stopTtsPlayback = useCallback(() => {
+    // Invalidate any in-flight /api/tts request, blob decode, or audio.play() promise
+    ttsTokenRef.current += 1;
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
     if (ttsAudioRef.current) {
-      ttsAudioRef.current.pause();
-      ttsAudioRef.current.src = '';
+      try {
+        ttsAudioRef.current.onended = null;
+        ttsAudioRef.current.onerror = null;
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current.currentTime = 0;
+        ttsAudioRef.current.src = '';
+      } catch {
+        // ignore
+      }
       ttsAudioRef.current = null;
     }
     if (ttsUrlRef.current) {
@@ -328,10 +355,23 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       }
     }
     setSpeakingMsgId(null);
-  };
+  }, []);
+
+  // Immediately stop any active TTS or Live Voice whenever tutor voice is disabled
+  useEffect(() => {
+    if (!tutorVoiceEnabled) {
+      stopTtsPlayback();
+      if (liveEngineRef.current) {
+        void stopLiveVoice();
+      }
+    }
+  }, [tutorVoiceEnabled, stopTtsPlayback]);
 
   const speakText = async (text: string, msgId: string) => {
     stopTtsPlayback();
+    const token = ttsTokenRef.current;
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
     setSpeakingMsgId(msgId);
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -340,31 +380,66 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
         method: 'POST',
         headers,
         body: JSON.stringify({ text, voiceName: 'Aoede' }),
+        signal: controller.signal,
       });
+      if (ttsTokenRef.current !== token) return;
       if (!resp.ok) throw new Error('TTS fallback');
       const blob = await resp.blob();
+      if (ttsTokenRef.current !== token) return;
+
       const url = URL.createObjectURL(blob);
+      if (ttsTokenRef.current !== token) {
+        URL.revokeObjectURL(url);
+        return;
+      }
       ttsUrlRef.current = url;
       const audio = new Audio(url);
       ttsAudioRef.current = audio;
       audio.onended = () => {
-        setSpeakingMsgId(null);
+        if (ttsTokenRef.current === token) {
+          setSpeakingMsgId(null);
+        }
       };
       audio.onerror = () => {
-        setSpeakingMsgId(null);
+        if (ttsTokenRef.current === token) {
+          setSpeakingMsgId(null);
+        }
       };
       await audio.play();
-    } catch {
+      if (ttsTokenRef.current !== token) {
+        audio.pause();
+        audio.src = '';
+        URL.revokeObjectURL(url);
+      }
+    } catch (err: unknown) {
+      // Never fall back to browser speechSynthesis if the user stopped or disabled playback
+      if (
+        ttsTokenRef.current !== token ||
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       // Graceful browser speechSynthesis fallback
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        const clean = text.replace(/[*_#`~>]/g, '');
+        const clean = text.replace(/```[\s\S]*?```/g, ' ').replace(/[*_#`~>]/g, '');
         const utter = new SpeechSynthesisUtterance(clean);
         utter.rate = 1.03;
-        utter.onend = () => setSpeakingMsgId(null);
-        utter.onerror = () => setSpeakingMsgId(null);
-        window.speechSynthesis.speak(utter);
-      } else {
+        utter.onend = () => {
+          if (ttsTokenRef.current === token) setSpeakingMsgId(null);
+        };
+        utter.onerror = () => {
+          if (ttsTokenRef.current === token) setSpeakingMsgId(null);
+        };
+        if (ttsTokenRef.current === token) {
+          window.speechSynthesis.speak(utter);
+        }
+      } else if (ttsTokenRef.current === token) {
         setSpeakingMsgId(null);
+      }
+    } finally {
+      if (ttsAbortRef.current === controller) {
+        ttsAbortRef.current = null;
       }
     }
   };
@@ -533,11 +608,23 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   };
 
   const stopLiveVoice = async () => {
-    await flushLiveTurnToThread();
-    liveEngineRef.current?.stop(true);
+    const engine = liveEngineRef.current;
     liveEngineRef.current = null;
+    engine?.stop(true);
     setLiveMuted(false);
     setLiveStatus('idle');
+    await flushLiveTurnToThread();
+  };
+
+  const handleSetTutorVoiceEnabled = (enabled: boolean) => {
+    tutorVoiceEnabledRef.current = enabled;
+    if (!enabled) {
+      stopTtsPlayback();
+      if (liveEngineRef.current) {
+        void stopLiveVoice();
+      }
+    }
+    onTutorVoiceEnabledChange(enabled);
   };
 
   const handleToggleLiveMute = () => {
@@ -588,7 +675,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     localChatAbortRef.current?.abort();
   };
 
-  const sendChatQuestion = async (questionText: string, forceSpeak = false) => {
+  const sendChatQuestion = async (questionText: string) => {
     const trimmed = questionText.trim();
     if (!trimmed || isSendingChat) return;
 
@@ -748,7 +835,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
       await onAppendMessages([userMsg, assistantMsg], 'chat');
 
-      if (autoSpeak || forceSpeak) {
+      if (tutorVoiceEnabledRef.current) {
         void speakText(assistantMsg.text, assistantMsg.id);
       }
     } catch (err: unknown) {
@@ -822,7 +909,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           speechRecRef.current = null;
           const spoken = finalTranscript.trim();
           if (spoken) {
-            void sendChatQuestion(spoken, true);
+            void sendChatQuestion(spoken);
           }
         };
 
@@ -861,7 +948,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           const res = await fetch('/api/transcribe-question', { method: 'POST', headers, body: fd });
           const data = await res.json();
           if (res.ok && data.text) {
-            await sendChatQuestion(data.text, true);
+            await sendChatQuestion(data.text);
           } else {
             if (data?.needsApiKey) onOpenApiKey();
             onNotify(data?.error || 'Could not understand speech. Try again.');
@@ -910,6 +997,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               {tutorStyle === 'concise' ? 'Concise' : tutorStyle === 'socratic' ? 'Socratic' : 'Deep'}
               {isVideo && includeVideoFrame ? ' · Screen' : ''}
               {isOfflineMode ? ' · Local' : effectiveWebSearch ? ' · Web' : ''}
+              {!isOfflineMode && !tutorVoiceEnabled ? ' · Voice Off' : ''}
             </span>
           </span>
 
@@ -1066,6 +1154,24 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             >
               <Globe size={13} />
               <span>Web Search: {effectiveWebSearch ? 'On' : 'Off'}</span>
+            </button>
+          )}
+
+          {!isOfflineMode && (
+            <button
+              id="btn-toggle-tutor-voice"
+              type="button"
+              className={`web-search-toggle ${tutorVoiceEnabled ? 'active' : ''}`}
+              onClick={() => handleSetTutorVoiceEnabled(!tutorVoiceEnabled)}
+              aria-pressed={tutorVoiceEnabled}
+              title={
+                tutorVoiceEnabled
+                  ? 'Tutor voice is on — click to disable all spoken replies and Live Voice'
+                  : 'Tutor voice is off — text-only replies (click to re-enable)'
+              }
+            >
+              {tutorVoiceEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
+              <span>Voice: {tutorVoiceEnabled ? 'On' : 'Off'}</span>
             </button>
           )}
         </div>
@@ -1282,18 +1388,25 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                         : ''
                   }`}
                   onClick={() => {
-                    if (isLiveRunning) void stopLiveVoice();
-                    else void startLiveVoice();
+                    if (isLiveRunning) {
+                      void stopLiveVoice();
+                    } else {
+                      if (!tutorVoiceEnabled) {
+                        handleSetTutorVoiceEnabled(true);
+                      }
+                      void startLiveVoice();
+                    }
                   }}
                   aria-label={isLiveRunning ? 'Stop live voice conversation' : 'Start live voice conversation'}
                 >
-                  {isLiveRunning ? <Square size={22} /> : <Mic size={24} />}
+                  {isLiveRunning ? <Square size={22} /> : tutorVoiceEnabled ? <Mic size={24} /> : <VolumeX size={24} />}
                 </button>
               </div>
 
               <div className="live-stage-copy">
                 <div className="live-status-text">
-                  {liveStatus === 'idle' && 'Tap to Pause & Talk Live'}
+                  {liveStatus === 'idle' &&
+                    (tutorVoiceEnabled ? 'Tap to Pause & Talk Live' : 'Tutor voice is off')}
                   {liveStatus === 'connecting' && 'Connecting live tutor...'}
                   {liveStatus === 'reconnecting' && 'Reconnecting live tutor...'}
                   {liveStatus === 'listening' && (liveMuted ? 'Microphone muted' : 'Listening — ask anything')}
@@ -1304,6 +1417,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 <div className="live-hint-text">
                   {liveError ? (
                     <span style={{ color: 'var(--danger)' }}>{liveError}</span>
+                  ) : !tutorVoiceEnabled && !isLiveRunning ? (
+                    'Tutor voice is disabled. Tap to re-enable voice, or type below.'
                   ) : isLiveRunning ? (
                     `Anchored at S#${currentSentenceIndex + 1} (${spoilerMode === 'no-spoilers' ? 'No Spoilers' : 'Full Context'}${isVideo && includeVideoFrame ? ' · Screen Shared' : ''}${effectiveWebSearch ? ' · Web Search' : ''})`
                   ) : isVideo && includeVideoFrame ? (
@@ -1380,7 +1495,11 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               <>
                 {activeMessages.map((msg) => (
                   <div key={msg.id} className={`msg-bubble ${msg.role}`}>
-                    <div>{msg.text}</div>
+                    {msg.role === 'assistant' ? (
+                      <RichMarkdown text={msg.text} />
+                    ) : (
+                      <div>{msg.text}</div>
+                    )}
                     {msg.role === 'assistant' && msg.sources && msg.sources.length > 0 && (
                       <div className="msg-sources" aria-label="Web search sources">
                         {msg.sources.map((src) => (
@@ -1444,7 +1563,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
                 {liveOutputDraft && (
                   <div className="msg-bubble assistant streaming">
-                    <div>{liveOutputDraft}</div>
+                    <RichMarkdown text={liveOutputDraft} />
                     <div className="msg-footer">
                       <span>Speaking live...</span>
                     </div>
@@ -1453,15 +1572,17 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
                 {isSendingChat && (
                   <div className="msg-bubble assistant streaming">
-                    <div>
-                      {localStreamDraft
-                        ? localStreamDraft
-                        : localIsThinking
+                    {localStreamDraft ? (
+                      <RichMarkdown text={localStreamDraft} />
+                    ) : (
+                      <div>
+                        {localIsThinking
                           ? `Reasoning locally (${shortLocalModel || 'Local LLM'})...`
                           : isOfflineMode
                             ? `Generating locally for Sentence #${currentSentenceIndex + 1}...`
                             : `Thinking through Sentence #${currentSentenceIndex + 1}...`}
-                    </div>
+                      </div>
+                    )}
                     {isOfflineMode && localStreamDraft && (
                       <div className="msg-footer">
                         <span>Streaming from {shortLocalModel || 'local model'}...</span>
@@ -1481,10 +1602,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 <label className="toggle-inline">
                   <input
                     type="checkbox"
-                    checked={autoSpeak}
+                    checked={tutorVoiceEnabled}
                     onChange={(e) => {
-                      setAutoSpeak(e.target.checked);
-                      if (!e.target.checked) stopTtsPlayback();
+                      handleSetTutorVoiceEnabled(e.target.checked);
                     }}
                   />
                   <span>Speak replies aloud</span>

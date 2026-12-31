@@ -133,6 +133,7 @@ export class GeminiLiveVoiceEngine {
   private nextPlayTime = 0;
   private isMuted = false;
   private isRunning = false;
+  private runToken = 0;
   private isSocketReady = false;
   private callbacks: LiveEngineCallbacks;
   private contextProvider: (() => LiveSessionContext) | null = null;
@@ -200,6 +201,7 @@ export class GeminiLiveVoiceEngine {
     contextOrProvider: LiveSessionContext | (() => LiveSessionContext)
   ): Promise<void> {
     this.stop(false);
+    const runToken = ++this.runToken;
     this.isRunning = true;
     this.reconnectAttempts = 0;
     this.rotationPending = false;
@@ -215,16 +217,24 @@ export class GeminiLiveVoiceEngine {
       const AudioCtxCtor =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.audioCtx = new AudioCtxCtor();
-      if (this.audioCtx.state === 'suspended') {
-        await this.audioCtx.resume();
+      const ctx = new AudioCtxCtor();
+      this.audioCtx = ctx;
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      if (!this.isRunning || this.runToken !== runToken) {
+        if (this.audioCtx === ctx) {
+          this.audioCtx = null;
+        }
+        ctx.close().catch(() => {});
+        return;
       }
 
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('Microphone access requires HTTPS or localhost in this browser.');
       }
 
-      this.micStream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -232,10 +242,18 @@ export class GeminiLiveVoiceEngine {
           autoGainControl: true,
         },
       });
+      if (!this.isRunning || this.runToken !== runToken) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+      this.micStream = stream;
 
       this.startHealthMonitor();
       this.openWebSocket(false);
     } catch (err: unknown) {
+      if (!this.isRunning || this.runToken !== runToken) return;
       const msg =
         err instanceof Error
           ? err.name === 'NotAllowedError'
@@ -318,6 +336,7 @@ export class GeminiLiveVoiceEngine {
         if (!this.micCaptureStarted) {
           await this.startMicCapture();
         }
+        if (!this.isRunning || this.ws !== ws) return;
 
         // Only reset backoff counter once the connection proves stable for 5s
         this.clearStableResetTimer();
@@ -548,15 +567,26 @@ export class GeminiLiveVoiceEngine {
   }
 
   private async startMicCapture(): Promise<void> {
-    if (!this.audioCtx || !this.micStream || this.micCaptureStarted) return;
+    if (!this.isRunning || !this.audioCtx || !this.micStream || this.micCaptureStarted) return;
     this.micCaptureStarted = true;
-    const source = this.audioCtx.createMediaStreamSource(this.micStream);
+    const ctx = this.audioCtx;
+    const runToken = this.runToken;
+    const source = ctx.createMediaStreamSource(this.micStream);
 
-    if (this.audioCtx.audioWorklet) {
+    if (ctx.audioWorklet) {
       const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
-      this.workletUrl = URL.createObjectURL(blob);
-      await this.audioCtx.audioWorklet.addModule(this.workletUrl);
-      const node = new AudioWorkletNode(this.audioCtx, 'pcm-capture-processor');
+      const workletUrl = URL.createObjectURL(blob);
+      this.workletUrl = workletUrl;
+      await ctx.audioWorklet.addModule(workletUrl);
+      if (!this.isRunning || this.runToken !== runToken || this.audioCtx !== ctx) {
+        try {
+          source.disconnect();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      const node = new AudioWorkletNode(ctx, 'pcm-capture-processor');
       node.port.onmessage = (e) => {
         if (!this.isRunning) return;
         const { pcm, rms } = e.data as { pcm: ArrayBuffer; rms: number };
@@ -574,15 +604,15 @@ export class GeminiLiveVoiceEngine {
       };
       source.connect(node);
       // Connect through a silent gain to keep AudioWorklet ticking on Safari/Chrome
-      const silentGain = this.audioCtx.createGain();
+      const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
       node.connect(silentGain);
-      silentGain.connect(this.audioCtx.destination);
+      silentGain.connect(ctx.destination);
       this.workletNode = node;
     } else {
       // Fallback for older mobile WebViews without AudioWorklet
-      const processor = this.audioCtx.createScriptProcessor(4096, 1, 1);
-      const ratio = this.audioCtx.sampleRate / 16000;
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const ratio = ctx.sampleRate / 16000;
       processor.onaudioprocess = (ev) => {
         if (!this.isRunning) return;
         const input = ev.inputBuffer.getChannelData(0);
@@ -608,16 +638,16 @@ export class GeminiLiveVoiceEngine {
         );
       };
       source.connect(processor);
-      const silentGain = this.audioCtx.createGain();
+      const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
       processor.connect(silentGain);
-      silentGain.connect(this.audioCtx.destination);
+      silentGain.connect(ctx.destination);
       this.fallbackProcessor = processor;
     }
   }
 
   private enqueuePcm24k(base64Pcm: string): void {
-    if (!this.audioCtx) return;
+    if (!this.isRunning || !this.audioCtx) return;
     if (this.audioCtx.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});
     }
@@ -661,7 +691,9 @@ export class GeminiLiveVoiceEngine {
   private flushPlayback(): void {
     for (const src of this.playbackSources) {
       try {
+        src.onended = null;
         src.stop();
+        src.disconnect();
       } catch {
         // ignore
       }
@@ -673,6 +705,7 @@ export class GeminiLiveVoiceEngine {
   }
 
   public stop(notifyIdle = true): void {
+    this.runToken += 1;
     this.isRunning = false;
     this.isSocketReady = false;
     this.micCaptureStarted = false;

@@ -191,6 +191,7 @@ export default function App() {
   const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(initialSaved.webSearchEnabled);
   const [includeVideoFrame, setIncludeVideoFrame] = useState<boolean>(initialSaved.includeVideoFrame);
   const [transcriptCollapsed, setTranscriptCollapsed] = useState<boolean>(initialSaved.transcriptCollapsed);
+  const [tutorVoiceEnabled, setTutorVoiceEnabled] = useState<boolean>(initialSaved.tutorVoiceEnabled);
   const [capturedFrame, setCapturedFrame] = useState<CapturedVideoFrame | null>(null);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [draftMessages, setDraftMessages] = useState<QaMessage[]>([]);
@@ -213,6 +214,13 @@ export default function App() {
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
+  }, []);
+
+  const handleTutorVoiceEnabledChange = useCallback((enabled: boolean) => {
+    setTutorVoiceEnabled(enabled);
+    if (!enabled) {
+      setInteractionMode((prev) => (prev === 'live' ? 'chat' : prev));
+    }
   }, []);
 
   const getActiveMediaEl = useCallback((): HTMLMediaElement | null => {
@@ -246,6 +254,7 @@ export default function App() {
         webSearchEnabled: overrides?.webSearchEnabled ?? webSearchEnabled,
         includeVideoFrame: overrides?.includeVideoFrame ?? includeVideoFrame,
         transcriptCollapsed: overrides?.transcriptCollapsed ?? transcriptCollapsed,
+        tutorVoiceEnabled: overrides?.tutorVoiceEnabled ?? tutorVoiceEnabled,
         positionsByLecture: positionsMapRef.current,
         updatedAt: Date.now(),
       });
@@ -261,6 +270,7 @@ export default function App() {
       webSearchEnabled,
       includeVideoFrame,
       transcriptCollapsed,
+      tutorVoiceEnabled,
     ]
   );
 
@@ -299,6 +309,7 @@ export default function App() {
     webSearchEnabled,
     includeVideoFrame,
     transcriptCollapsed,
+    tutorVoiceEnabled,
   ]);
 
   // Auto-open Upload Modal and resume any interrupted transcription on refresh/reopen
@@ -915,7 +926,7 @@ export default function App() {
         setIsFullscreenTutorOpen(true);
       }
       setMobileView('tutor');
-      if (!isOfflineMode && interactionMode === 'live') {
+      if (!isOfflineMode && interactionMode === 'live' && tutorVoiceEnabled) {
         setLiveAutoStartNonce((n) => n + 1);
       }
     },
@@ -930,6 +941,7 @@ export default function App() {
       activeSavedThread,
       interactionMode,
       isOfflineMode,
+      tutorVoiceEnabled,
     ]
   );
 
@@ -1974,6 +1986,7 @@ export default function App() {
             tutorStyle={tutorStyle}
             interactionMode={interactionMode}
             webSearchEnabled={webSearchEnabled}
+            tutorVoiceEnabled={tutorVoiceEnabled}
             activeMessages={activeMessages}
             activeThreadId={activeThreadId}
             activeThreadSaved={Boolean(activeSavedThread)}
@@ -1984,6 +1997,7 @@ export default function App() {
             onTutorStyleChange={setTutorStyle}
             onInteractionModeChange={setInteractionMode}
             onWebSearchEnabledChange={setWebSearchEnabled}
+            onTutorVoiceEnabledChange={handleTutorVoiceEnabledChange}
             onIncludeVideoFrameChange={setIncludeVideoFrame}
             onCaptureVideoFrame={handleCaptureVideoFrame}
             onLiveActiveChange={setIsLiveActive}

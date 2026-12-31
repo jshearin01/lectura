@@ -14,6 +14,7 @@ export interface PersistedPlaybackState {
   webSearchEnabled: boolean;
   includeVideoFrame: boolean;
   transcriptCollapsed: boolean;
+  tutorVoiceEnabled: boolean;
   positionsByLecture: Record<string, number>;
   updatedAt: number;
 }
@@ -29,6 +30,7 @@ const DEFAULT_STATE: PersistedPlaybackState = {
   webSearchEnabled: false,
   includeVideoFrame: true,
   transcriptCollapsed: false,
+  tutorVoiceEnabled: true,
   positionsByLecture: {},
   updatedAt: 0,
 };
@@ -53,6 +55,7 @@ export function loadPersistedPlayback(): PersistedPlaybackState {
       webSearchEnabled: Boolean(parsed.webSearchEnabled),
       includeVideoFrame: typeof parsed.includeVideoFrame === 'boolean' ? parsed.includeVideoFrame : true,
       transcriptCollapsed: Boolean(parsed.transcriptCollapsed),
+      tutorVoiceEnabled: typeof parsed.tutorVoiceEnabled === 'boolean' ? parsed.tutorVoiceEnabled : true,
       positionsByLecture:
         parsed.positionsByLecture && typeof parsed.positionsByLecture === 'object'
           ? parsed.positionsByLecture
