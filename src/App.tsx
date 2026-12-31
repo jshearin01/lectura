@@ -2774,6 +2774,7 @@ export default function App() {
             onLiveActiveChange={setIsLiveActive}
             onPauseLecture={pauseLecture}
             onResumeLecture={resumeLecture}
+            onJumpToSentence={seekToSentenceIndex}
             onAppendMessages={handleAppendMessages}
             onSaveCurrentThread={handleSaveCurrentThread}
             onStartFreshThread={handleStartFreshThread}

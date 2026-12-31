@@ -7,7 +7,13 @@ import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Type } from '@google/genai';
+import { EventType } from '@ag-ui/core';
 import { buildTutorSystemPrompt, buildTranscriptionPrompt } from './lib/prompts.js';
+import {
+  GEMINI_AG_UI_FUNCTION_DECLARATIONS,
+  normalizeAgUiWidget,
+  createAgUiStreamParser,
+} from './lib/agUiWidgets.js';
 import { safeFetch, readBoundedText, parsePodcastRss } from './lib/podcast.js';
 import {
   DEFAULT_LOCAL_LLM_BASE_URL,
@@ -315,6 +321,366 @@ app.post('/api/chat', rateLimit(40), async (req, res) => {
   } catch (err) {
     console.error('[POST /api/chat] error:', err?.message || err);
     res.status(500).json({ error: 'Unable to reach the AI tutor right now. Verify your API key and try again.' });
+  }
+});
+
+// AG-UI v1.0 SSE streaming tutor endpoint (Controlled Generative UI + live text deltas)
+app.post('/api/ag-ui', rateLimit(40), async (req, res) => {
+  const client = getRequestAi(req);
+  if (!client) {
+    return res.status(401).json({
+      error: 'Add your Gemini API key to activate the AI tutor.',
+      needsApiKey: true,
+    });
+  }
+
+  const body = req.body || {};
+  const fp = body.forwardedProps && typeof body.forwardedProps === 'object' ? body.forwardedProps : {};
+  const threadId = String(body.threadId || `thread-${Date.now()}`);
+  const runId = String(body.runId || `run-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+
+  const incomingMessages = Array.isArray(body.messages) ? body.messages : [];
+  const lastUserFromAgUi = [...incomingMessages]
+    .reverse()
+    .find((m) => m && m.role === 'user' && typeof m.content === 'string' && m.content.trim());
+
+  const cleanQuestion = String(fp.userMessage || lastUserFromAgUi?.content || '').trim();
+  if (!cleanQuestion) {
+    return res.status(400).json({ error: 'Please provide a question.' });
+  }
+
+  const useWebSearch = Boolean(fp.webSearchEnabled);
+  const cleanFrame = sanitizeFrameImage(fp.frameImage);
+  const agUiMode = useWebSearch ? 'fenced' : 'tools';
+
+  const systemInstruction = buildTutorSystemPrompt({
+    lectureTitle: fp.lectureTitle,
+    speaker: fp.speaker,
+    sentences: fp.sentences,
+    currentSentenceIndex: fp.currentSentenceIndex,
+    currentTimeSec: fp.currentTimeSec,
+    spoilerMode: fp.spoilerMode,
+    tutorStyle: fp.tutorStyle,
+    webSearchEnabled: useWebSearch,
+    priorThreadsSummary: fp.priorThreadsSummary,
+    isVoice: false,
+    isVideo: Boolean(fp.isVideo),
+    hasVisualFrame: Boolean(cleanFrame),
+    agUiMode,
+  });
+
+  const rawHistory = Array.isArray(fp.history)
+    ? fp.history.slice(-20)
+    : incomingMessages.slice(0, -1).slice(-20).map((m) => ({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        text: typeof m.content === 'string' ? m.content : '',
+      }));
+
+  const contents = rawHistory
+    .filter((m) => m && typeof m.text === 'string' && m.text.trim())
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.text.trim() }],
+    }));
+
+  const userParts = [];
+  if (cleanFrame) {
+    userParts.push({
+      inlineData: {
+        mimeType: cleanFrame.mimeType,
+        data: cleanFrame.data,
+      },
+    });
+  }
+  userParts.push({ text: cleanQuestion });
+  contents.push({ role: 'user', parts: userParts });
+
+  // Switch to SSE transport for AG-UI event stream
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  });
+
+  const sendEvent = (event) => {
+    if (clientClosed || res.writableEnded) return;
+    res.write(`data: ${JSON.stringify({ timestamp: Date.now(), ...event })}\n\n`);
+  };
+
+  sendEvent({
+    type: EventType.RUN_STARTED,
+    threadId,
+    runId,
+  });
+
+  sendEvent({
+    type: EventType.STATE_SNAPSHOT,
+    snapshot: {
+      lectureTitle: String(fp.lectureTitle || ''),
+      currentSentenceIndex: Number(fp.currentSentenceIndex) || 0,
+      currentTimeSec: Number(fp.currentTimeSec) || 0,
+      spoilerMode: String(fp.spoilerMode || 'no-spoilers'),
+      tutorStyle: String(fp.tutorStyle || 'concise'),
+      webSearchEnabled: useWebSearch,
+    },
+  });
+
+  let textSeq = 0;
+  let openTextMessageId = null;
+  let lastTextMessageId = null;
+  let totalTextChars = 0;
+  let widgetSeq = 0;
+  const emittedWidgets = [];
+  let sources = [];
+  let usedModel = CHAT_MODELS[0];
+
+  const ensureTextStarted = () => {
+    if (openTextMessageId) return openTextMessageId;
+    textSeq += 1;
+    openTextMessageId = `msg-${runId}-${textSeq}`;
+    lastTextMessageId = openTextMessageId;
+    sendEvent({
+      type: EventType.TEXT_MESSAGE_START,
+      messageId: openTextMessageId,
+      role: 'assistant',
+    });
+    return openTextMessageId;
+  };
+
+  const closeTextIfOpen = () => {
+    if (!openTextMessageId) return;
+    sendEvent({
+      type: EventType.TEXT_MESSAGE_END,
+      messageId: openTextMessageId,
+    });
+    openTextMessageId = null;
+  };
+
+  const emitWidgetToolCall = (widget) => {
+    if (!widget || clientClosed) return;
+    closeTextIfOpen();
+    widgetSeq += 1;
+    const toolCallId = widget.id || `tc-${runId}-${widgetSeq}`;
+    emittedWidgets.push({ ...widget, id: toolCallId });
+    sendEvent({
+      type: EventType.TOOL_CALL_START,
+      toolCallId,
+      toolCallName: widget.type,
+      ...(lastTextMessageId ? { parentMessageId: lastTextMessageId } : {}),
+    });
+    sendEvent({
+      type: EventType.TOOL_CALL_ARGS,
+      toolCallId,
+      delta: JSON.stringify(widget.data),
+    });
+    sendEvent({
+      type: EventType.TOOL_CALL_END,
+      toolCallId,
+    });
+    sendEvent({
+      type: EventType.TOOL_CALL_RESULT,
+      messageId: `tr-${toolCallId}`,
+      toolCallId,
+      content: JSON.stringify({ rendered: true, widgetId: toolCallId, type: widget.type }),
+      role: 'tool',
+    });
+  };
+
+  const parser = createAgUiStreamParser({
+    onText: (delta) => {
+      if (!delta || clientClosed) return;
+      totalTextChars += delta.length;
+      const msgId = ensureTextStarted();
+      sendEvent({
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: msgId,
+        delta,
+      });
+    },
+    onWidget: (widget) => {
+      emitWidgetToolCall(widget);
+    },
+  });
+
+  try {
+    let streamSucceeded = false;
+    let lastErr = null;
+    const rawToolCallParts = [];
+    const executedToolNames = [];
+
+    for (const model of CHAT_MODELS) {
+      if (clientClosed) break;
+      try {
+        const stream = await client.models.generateContentStream({
+          model,
+          contents,
+          config: {
+            systemInstruction,
+            temperature: 0.5,
+            tools: useWebSearch
+              ? [{ googleSearch: {} }]
+              : [{ functionDeclarations: GEMINI_AG_UI_FUNCTION_DECLARATIONS }],
+          },
+        });
+
+        usedModel = model;
+        for await (const chunk of stream) {
+          if (clientClosed) break;
+
+          const chunkText = typeof chunk?.text === 'string' ? chunk.text : '';
+          if (chunkText) {
+            parser.push(chunkText);
+          }
+
+          const rawParts = chunk?.candidates?.[0]?.content?.parts;
+          if (Array.isArray(rawParts)) {
+            for (const part of rawParts) {
+              if (part && part.functionCall) {
+                rawToolCallParts.push(part);
+              }
+            }
+          }
+
+          const fnCalls = Array.isArray(chunk?.functionCalls) ? chunk.functionCalls : [];
+          for (const call of fnCalls) {
+            const normalized = normalizeAgUiWidget(call?.name, call?.args, call?.id);
+            if (normalized) {
+              executedToolNames.push({ name: call.name, id: call.id, title: normalized.title });
+              emitWidgetToolCall(normalized);
+            }
+          }
+
+          if (useWebSearch) {
+            const meta = chunk?.candidates?.[0]?.groundingMetadata;
+            if (meta) {
+              const extracted = extractGroundingSources(meta);
+              if (extracted.length > 0) {
+                sources = extracted;
+              }
+            }
+          }
+        }
+
+        streamSucceeded = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        console.warn(`[POST /api/ag-ui] model ${model} failed:`, err?.message || err);
+        // Only fall back to another model if nothing has been emitted to the client yet
+        if (totalTextChars > 0 || emittedWidgets.length > 0) {
+          throw err;
+        }
+      }
+    }
+
+    if (clientClosed) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    if (!streamSucceeded) {
+      throw lastErr || new Error('All Gemini models failed.');
+    }
+
+    parser.flush();
+
+    // If Gemini emitted native widget tool call(s) with no accompanying prose yet,
+    // send the functionResponse turn so the learner also receives a concise explanation alongside the widget.
+    if (totalTextChars === 0 && executedToolNames.length > 0 && rawToolCallParts.length > 0 && !clientClosed) {
+      try {
+        const followUpContents = [
+          ...contents,
+          {
+            role: 'model',
+            parts: rawToolCallParts,
+          },
+          {
+            role: 'user',
+            parts: executedToolNames.map((tc) => ({
+              functionResponse: {
+                name: tc.name,
+                ...(tc.id ? { id: tc.id } : {}),
+                response: {
+                  rendered: true,
+                  title: tc.title,
+                  instruction:
+                    'The interactive widget is now displayed inline for the learner. Write a concise, clear prose explanation (2-4 sentences) that introduces or explains the key insight shown in the widget without repeating raw JSON.',
+                },
+              },
+            })),
+          },
+        ];
+
+        const followUpStream = await client.models.generateContentStream({
+          model: usedModel,
+          contents: followUpContents,
+          config: {
+            systemInstruction,
+            temperature: 0.5,
+          },
+        });
+
+        for await (const chunk of followUpStream) {
+          if (clientClosed) break;
+          const chunkText = typeof chunk?.text === 'string' ? chunk.text : '';
+          if (chunkText) {
+            parser.push(chunkText);
+          }
+        }
+        parser.flush();
+      } catch (followUpErr) {
+        // Non-fatal: the widget itself already rendered cleanly
+        console.warn('[POST /api/ag-ui] follow-up explanation skipped:', followUpErr?.message || followUpErr);
+      }
+    }
+
+    closeTextIfOpen();
+
+    if (totalTextChars === 0 && emittedWidgets.length === 0) {
+      sendEvent({
+        type: EventType.RUN_ERROR,
+        message: 'Received an empty response from the tutor model.',
+      });
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    if (sources.length > 0) {
+      sendEvent({
+        type: EventType.CUSTOM,
+        name: 'grounding_sources',
+        value: { sources },
+      });
+    }
+
+    sendEvent({
+      type: EventType.CUSTOM,
+      name: 'tutor_meta',
+      value: { model: usedModel, widgetCount: emittedWidgets.length },
+    });
+
+    sendEvent({
+      type: EventType.RUN_FINISHED,
+      threadId,
+      runId,
+    });
+    if (!res.writableEnded) res.end();
+  } catch (err) {
+    console.error('[POST /api/ag-ui] error:', err?.message || err);
+    closeTextIfOpen();
+    sendEvent({
+      type: EventType.RUN_ERROR,
+      message: 'Unable to reach the AI tutor right now. Verify your API key and try again.',
+    });
+    if (!res.writableEnded) res.end();
   }
 });
 

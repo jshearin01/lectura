@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AgUiWidget,
   GroundingSource,
   InteractionMode,
   LectureRecord,
@@ -38,13 +39,19 @@ import type {
 } from '../types';
 import type { CapturedVideoFrame } from '../lib/mediaUtils';
 import { formatTime } from '../lib/transcriptParser';
-import { streamLocalLlmChat } from '../lib/localLlmClient';
+import {
+  AG_UI_TOOL_LABELS,
+  AgUiTutorError,
+  runCloudAgUiTutor,
+  runOfflineAgUiTutor,
+} from '../lib/agUiClient';
 import {
   GeminiLiveVoiceEngine,
   type LiveSessionContext,
   type LiveStatus,
 } from '../lib/liveAudioEngine';
 import { RichMarkdown } from './RichMarkdown';
+import { AgUiWidgetRenderer } from './AgUiWidgetRenderer';
 
 export interface TutorPanelHandle {
   focusComposer: () => void;
@@ -114,6 +121,7 @@ interface TutorPanelProps {
   onLiveActiveChange: (active: boolean) => void;
   onPauseLecture: () => void;
   onResumeLecture: () => void;
+  onJumpToSentence?: (sentenceIndex: number) => void;
   onAppendMessages: (msgs: QaMessage[], mode: InteractionMode) => Promise<void>;
   onSaveCurrentThread: () => Promise<void>;
   onStartFreshThread: () => void;
@@ -180,6 +188,7 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
   onLiveActiveChange,
   onPauseLecture,
   onResumeLecture,
+  onJumpToSentence,
   onAppendMessages,
   onSaveCurrentThread,
   onStartFreshThread,
@@ -194,6 +203,8 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
   const [isSendingChat, setIsSendingChat] = useState(false);
   const [pendingUserQuestion, setPendingUserQuestion] = useState('');
   const [localStreamDraft, setLocalStreamDraft] = useState('');
+  const [streamWidgets, setStreamWidgets] = useState<AgUiWidget[]>([]);
+  const [activeToolName, setActiveToolName] = useState<string | null>(null);
   const [localIsThinking, setLocalIsThinking] = useState(false);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
@@ -224,6 +235,7 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
   const prevAutoStartNonceRef = useRef(liveAutoStartNonce);
   const localChatAbortRef = useRef<AbortController | null>(null);
   const localStreamLatestRef = useRef('');
+  const streamWidgetsRef = useRef<AgUiWidget[]>([]);
   const visionFallbackNotifiedModelRef = useRef('');
 
   const effectiveInteractionMode: InteractionMode = isOfflineMode ? 'chat' : interactionMode;
@@ -296,7 +308,16 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [activeMessages.length, liveInputDraft, liveOutputDraft, localStreamDraft, pendingUserQuestion, isSendingChat]);
+  }, [
+    activeMessages.length,
+    liveInputDraft,
+    liveOutputDraft,
+    localStreamDraft,
+    streamWidgets.length,
+    activeToolName,
+    pendingUserQuestion,
+    isSendingChat,
+  ]);
 
   useEffect(() => {
     onLiveActiveChange(isLiveRunning);
@@ -740,8 +761,11 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
     setIsSendingChat(true);
     setPendingUserQuestion(trimmed);
     setLocalStreamDraft('');
+    setStreamWidgets([]);
+    setActiveToolName(null);
     setLocalIsThinking(false);
     localStreamLatestRef.current = '';
+    streamWidgetsRef.current = [];
 
     const userMsg: QaMessage = {
       id: `u-${Date.now()}`,
@@ -751,154 +775,159 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
       createdAt: Date.now(),
     };
 
-    if (isOfflineMode) {
-      localChatAbortRef.current?.abort();
-      const controller = new AbortController();
-      localChatAbortRef.current = controller;
+    localChatAbortRef.current?.abort();
+    const controller = new AbortController();
+    localChatAbortRef.current = controller;
 
-      try {
-        const result = await streamLocalLlmChat({
-          config: localLlmConfig,
-          useLocalProxy: localLlmProxyAvailable,
-          lectureTitle: lecture.title,
-          speaker: lecture.speaker,
-          sentences: lecture.sentences,
-          currentSentenceIndex,
-          currentTimeSec,
-          spoilerMode,
-          tutorStyle,
-          isVideo,
-          frameImage: activeFrame
-            ? { data: activeFrame.base64, mimeType: activeFrame.mimeType }
-            : null,
-          priorThreadsSummary,
-          messages: activeMessages,
-          userMessage: trimmed,
-          signal: controller.signal,
-          onToken: (visibleText, isThinking) => {
-            localStreamLatestRef.current = visibleText;
-            setLocalStreamDraft(visibleText);
-            setLocalIsThinking(isThinking);
-          },
-        });
+    const agUiThreadId = activeThreadId || `draft-${lecture.id}-${currentSentenceIndex}`;
 
-        const assistantTs = Math.max(Date.now(), userMsg.createdAt + 1);
-        const assistantMsg: QaMessage = {
-          id: `a-${assistantTs}`,
-          role: 'assistant',
-          text: result.reply,
-          mode: 'chat',
-          createdAt: assistantTs,
-        };
+    const agUiCallbacks = {
+      onTextUpdate: (fullText: string, isThinking?: boolean) => {
+        localStreamLatestRef.current = fullText;
+        setLocalStreamDraft(fullText);
+        setLocalIsThinking(Boolean(isThinking));
+      },
+      onWidget: (widget: AgUiWidget) => {
+        streamWidgetsRef.current = [...streamWidgetsRef.current, widget];
+        setStreamWidgets(streamWidgetsRef.current);
+      },
+      onActiveToolChange: (toolName: string | null) => {
+        setActiveToolName(toolName);
+      },
+    };
 
-        // Clear optimistic pending/streaming UI before appending so React batches the swap atomically
-        setPendingUserQuestion('');
-        setLocalStreamDraft('');
-        setLocalIsThinking(false);
-        setIsSendingChat(false);
-
-        await onAppendMessages([userMsg, assistantMsg], 'chat');
-
-        if (
-          result.visionFallbackUsed &&
-          visionFallbackNotifiedModelRef.current !== localLlmConfig.model
-        ) {
-          visionFallbackNotifiedModelRef.current = localLlmConfig.model;
-          onNotify(
-            'This local model is text-only — answered using the transcript. Toggle Screen: Off to skip frame capture.'
-          );
-        }
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          const partial = localStreamLatestRef.current.trim();
-          if (partial) {
-            const partialTs = Math.max(Date.now(), userMsg.createdAt + 1);
-            const partialMsg: QaMessage = {
-              id: `a-${partialTs}`,
-              role: 'assistant',
-              text: partial,
-              mode: 'chat',
-              createdAt: partialTs,
-            };
-            setPendingUserQuestion('');
-            setLocalStreamDraft('');
-            setLocalIsThinking(false);
-            setIsSendingChat(false);
-            await onAppendMessages([userMsg, partialMsg], 'chat');
-          }
-        } else {
-          onNotify(
-            err instanceof Error ? err.message : 'Unable to reach your local LLM server.'
-          );
-        }
-      } finally {
-        localChatAbortRef.current = null;
-        setPendingUserQuestion('');
-        setLocalStreamDraft('');
-        setLocalIsThinking(false);
-        setIsSendingChat(false);
-      }
-      return;
-    }
+    const clearStreamingUi = () => {
+      setPendingUserQuestion('');
+      setLocalStreamDraft('');
+      setStreamWidgets([]);
+      setActiveToolName(null);
+      setLocalIsThinking(false);
+      setIsSendingChat(false);
+    };
 
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (clientApiKey) headers['x-gemini-api-key'] = clientApiKey;
-      const resp = await fetch('/api/chat', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          lectureTitle: lecture.title,
-          speaker: lecture.speaker,
-          sentences: lecture.sentences,
-          currentSentenceIndex,
-          currentTimeSec,
-          spoilerMode,
-          tutorStyle,
-          webSearchEnabled: effectiveWebSearch,
-          isVideo,
-          frameImage: activeFrame
-            ? { data: activeFrame.base64, mimeType: activeFrame.mimeType }
-            : undefined,
-          priorThreadsSummary,
-          messages: activeMessages,
-          userMessage: trimmed,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        if (data?.needsApiKey) onOpenApiKey();
-        throw new Error(data?.error || 'Tutor request failed.');
+      const result = isOfflineMode
+        ? await runOfflineAgUiTutor(
+            {
+              threadId: agUiThreadId,
+              config: localLlmConfig,
+              useLocalProxy: localLlmProxyAvailable,
+              lectureTitle: lecture.title,
+              speaker: lecture.speaker,
+              sentences: lecture.sentences,
+              currentSentenceIndex,
+              currentTimeSec,
+              spoilerMode,
+              tutorStyle,
+              isVideo,
+              frameImage: activeFrame
+                ? { data: activeFrame.base64, mimeType: activeFrame.mimeType }
+                : null,
+              priorThreadsSummary,
+              messages: activeMessages,
+              userMessage: trimmed,
+              abortController: controller,
+            },
+            agUiCallbacks
+          )
+        : await runCloudAgUiTutor(
+            {
+              threadId: agUiThreadId,
+              userApiKey: clientApiKey || undefined,
+              lectureTitle: lecture.title,
+              speaker: lecture.speaker,
+              sentences: lecture.sentences,
+              currentSentenceIndex,
+              currentTimeSec,
+              spoilerMode,
+              tutorStyle,
+              webSearchEnabled: effectiveWebSearch,
+              isVideo,
+              frameImage: activeFrame
+                ? { data: activeFrame.base64, mimeType: activeFrame.mimeType }
+                : null,
+              priorThreadsSummary,
+              messages: activeMessages,
+              userMessage: trimmed,
+              abortController: controller,
+            },
+            agUiCallbacks
+          );
+
+      const finalText = result.reply.trim();
+      const finalWidgets = result.widgets;
+      const finalSources = result.sources;
+
+      if (!finalText && finalWidgets.length === 0) {
+        clearStreamingUi();
+        return;
       }
 
-      const sources: GroundingSource[] = Array.isArray(data.sources) ? data.sources : [];
       const assistantTs = Math.max(Date.now(), userMsg.createdAt + 1);
       const assistantMsg: QaMessage = {
         id: `a-${assistantTs}`,
         role: 'assistant',
-        text: data.reply,
+        text: finalText,
         mode: 'chat',
         createdAt: assistantTs,
-        ...(sources.length > 0 ? { sources } : {}),
+        ...(finalSources.length > 0 ? { sources: finalSources } : {}),
+        ...(finalWidgets.length > 0 ? { widgets: finalWidgets } : {}),
       };
 
-      // Clear pending user bubble & thinking indicator in the same render batch as appending messages
-      // so the tutor reply never appears above a duplicate pending user bubble while Firestore saves.
-      setPendingUserQuestion('');
-      setIsSendingChat(false);
+      // Clear pending user bubble & streaming state synchronously before appending so React batches
+      // the swap atomically and the tutor reply never appears above a duplicate pending user bubble.
+      clearStreamingUi();
 
       const appendPromise = onAppendMessages([userMsg, assistantMsg], 'chat');
 
-      if (tutorVoiceEnabledRef.current) {
+      if (!isOfflineMode && tutorVoiceEnabledRef.current && assistantMsg.text.trim()) {
         void speakText(assistantMsg.text, assistantMsg.id);
       }
 
       await appendPromise;
+
+      if (
+        isOfflineMode &&
+        result.visionFallbackUsed &&
+        visionFallbackNotifiedModelRef.current !== localLlmConfig.model
+      ) {
+        visionFallbackNotifiedModelRef.current = localLlmConfig.model;
+        onNotify(
+          'This local model is text-only — answered using the transcript. Toggle Screen: Off to skip frame capture.'
+        );
+      }
     } catch (err: unknown) {
-      onNotify(err instanceof Error ? err.message : 'Unable to reach tutor.');
+      if (err instanceof AgUiTutorError && err.needsApiKey) {
+        onOpenApiKey();
+      }
+      if (controller.signal.aborted) {
+        const partialText = localStreamLatestRef.current.trim();
+        const partialWidgets = streamWidgetsRef.current;
+        if (partialText || partialWidgets.length > 0) {
+          const partialTs = Math.max(Date.now(), userMsg.createdAt + 1);
+          const partialMsg: QaMessage = {
+            id: `a-${partialTs}`,
+            role: 'assistant',
+            text: partialText,
+            mode: 'chat',
+            createdAt: partialTs,
+            ...(partialWidgets.length > 0 ? { widgets: partialWidgets } : {}),
+          };
+          clearStreamingUi();
+          await onAppendMessages([userMsg, partialMsg], 'chat');
+        }
+      } else {
+        onNotify(
+          err instanceof Error
+            ? err.message
+            : isOfflineMode
+              ? 'Unable to reach your local LLM server.'
+              : 'Unable to reach tutor.'
+        );
+      }
     } finally {
-      setPendingUserQuestion('');
-      setIsSendingChat(false);
+      localChatAbortRef.current = null;
+      clearStreamingUi();
     }
   };
 
@@ -1720,9 +1749,21 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
             ) : (
               <>
                 {activeMessages.map((msg) => (
-                  <div key={msg.id} className={`msg-bubble ${msg.role}`}>
+                  <div
+                    key={msg.id}
+                    className={`msg-bubble ${msg.role}${msg.widgets && msg.widgets.length > 0 ? ' has-widgets' : ''}`}
+                  >
                     {msg.role === 'assistant' && msg.mode !== 'live' ? (
-                      <RichMarkdown text={msg.text} />
+                      <>
+                        {msg.text.trim() && <RichMarkdown text={msg.text} />}
+                        {msg.widgets && msg.widgets.length > 0 && (
+                          <AgUiWidgetRenderer
+                            widgets={msg.widgets}
+                            sentences={lecture.sentences}
+                            onJumpToSentence={onJumpToSentence}
+                          />
+                        )}
+                      </>
                     ) : (
                       <div>{msg.text}</div>
                     )}
@@ -1752,7 +1793,7 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
                             ? `Local Tutor${shortLocalModel ? ` · ${shortLocalModel}` : ''}`
                             : 'Lectura Tutor'}
                       </span>
-                      {msg.role === 'assistant' && !isOfflineMode && (
+                      {msg.role === 'assistant' && !isOfflineMode && msg.text.trim() && (
                         <button
                           type="button"
                           className="speak-mini-btn"
@@ -1797,10 +1838,10 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
                 )}
 
                 {isSendingChat && (
-                  <div className="msg-bubble assistant streaming">
+                  <div className={`msg-bubble assistant streaming${streamWidgets.length > 0 ? ' has-widgets' : ''}`}>
                     {localStreamDraft ? (
                       <RichMarkdown text={localStreamDraft} />
-                    ) : (
+                    ) : streamWidgets.length === 0 && !activeToolName ? (
                       <div>
                         {localIsThinking
                           ? `Reasoning locally (${shortLocalModel || 'Local LLM'})...`
@@ -1808,10 +1849,30 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
                             ? `Generating locally for Sentence #${currentSentenceIndex + 1}...`
                             : `Thinking through Sentence #${currentSentenceIndex + 1}...`}
                       </div>
+                    ) : null}
+
+                    {streamWidgets.length > 0 && (
+                      <AgUiWidgetRenderer
+                        widgets={streamWidgets}
+                        sentences={lecture.sentences}
+                        onJumpToSentence={onJumpToSentence}
+                      />
                     )}
-                    {isOfflineMode && localStreamDraft && (
+
+                    {activeToolName && (
+                      <div className="agui-tool-status-pill" role="status" aria-live="polite">
+                        <span className="agui-tool-pulse" />
+                        <span>{AG_UI_TOOL_LABELS[activeToolName] || 'Building interactive widget…'}</span>
+                      </div>
+                    )}
+
+                    {(localStreamDraft || streamWidgets.length > 0) && (
                       <div className="msg-footer">
-                        <span>Streaming from {shortLocalModel || 'local model'}...</span>
+                        <span>
+                          {isOfflineMode
+                            ? `Streaming from ${shortLocalModel || 'local model'}...`
+                            : 'Streaming via AG-UI...'}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -1904,7 +1965,7 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
                 }}
               />
 
-              {isOfflineMode && isSendingChat ? (
+              {isSendingChat ? (
                 <button
                   id="btn-stop-generation"
                   type="button"
@@ -1912,7 +1973,7 @@ export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
                   onClick={stopLocalGeneration}
                   aria-label="Stop generating"
                   data-action="stop-generation"
-                  title="Stop local model generation"
+                  title="Stop response generation"
                 >
                   <Square size={16} />
                 </button>

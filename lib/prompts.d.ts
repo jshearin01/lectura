@@ -23,6 +23,7 @@ export interface BuildTutorSystemPromptParams {
   textOnly?: boolean;
   omitUpcomingWhenNoSpoilers?: boolean;
   maxTranscriptChars?: number;
+  agUiMode?: 'tools' | 'fenced' | 'none';
 }
 
 export function buildTutorSystemPrompt(params: BuildTutorSystemPromptParams): string;

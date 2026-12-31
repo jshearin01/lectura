@@ -415,6 +415,7 @@ function buildDirectOpenAiMessages(params: LocalChatRequestParams, includeImage:
     textOnly: true,
     omitUpcomingWhenNoSpoilers: true,
     maxTranscriptChars,
+    agUiMode: 'fenced',
   });
 
   const out: Array<{
