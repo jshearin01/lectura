@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Cpu,
   Download,
+  Keyboard,
   KeyRound,
   LogOut,
   Plus,
@@ -17,6 +18,7 @@ interface HeaderProps {
   user: User | null;
   onOpenLibrary: () => void;
   onOpenUpload: () => void;
+  onOpenShortcuts: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
   canInstallPwa: boolean;
@@ -33,6 +35,7 @@ export const Header: React.FC<HeaderProps> = ({
   user,
   onOpenLibrary,
   onOpenUpload,
+  onOpenShortcuts,
   onSignIn,
   onSignOut,
   canInstallPwa,
@@ -68,7 +71,10 @@ export const Header: React.FC<HeaderProps> = ({
           type="button"
           className="lecture-picker-btn"
           onClick={onOpenLibrary}
-          title="Switch lecture or open library"
+          title="Switch lecture or open library (O)"
+          aria-label={`Open lecture library (current: ${lectureTitle})`}
+          aria-keyshortcuts="o"
+          data-action="open-library"
         >
           <BookOpen size={15} style={{ flexShrink: 0, color: 'var(--accent)' }} />
           <span className="lecture-picker-title">{lectureTitle}</span>
@@ -77,6 +83,20 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       <div className="header-right">
+        <button
+          id="btn-open-shortcuts"
+          type="button"
+          className="btn btn-ghost btn-sm hide-mobile"
+          onClick={onOpenShortcuts}
+          aria-label="Keyboard shortcuts and automation controls"
+          aria-keyshortcuts="?"
+          data-action="open-shortcuts"
+          title="Keyboard shortcuts & CDP controls (?)"
+          style={{ minWidth: 34, padding: '0 8px' }}
+        >
+          <Keyboard size={15} />
+        </button>
+
         {canInstallPwa && (
           <button
             id="btn-install-pwa"
@@ -84,6 +104,7 @@ export const Header: React.FC<HeaderProps> = ({
             className="btn btn-secondary btn-sm hide-mobile"
             onClick={onInstallPwa}
             title="Install Lectura on your device"
+            data-action="install-pwa"
           >
             <Download size={14} />
             <span>Install</span>
@@ -97,10 +118,12 @@ export const Header: React.FC<HeaderProps> = ({
             className="btn btn-sm header-icon-mobile btn-teal"
             onClick={onOpenApiKey}
             aria-label="Offline Local LLM settings"
+            aria-keyshortcuts="p"
+            data-action="open-ai-settings"
             title={
               localModelName
-                ? `100% Offline Local LLM (${localModelName}) — click to configure or switch to Cloud AI`
-                : '100% Offline Local LLM — click to select a local model'
+                ? `100% Offline Local LLM (${localModelName}) — click to configure or switch to Cloud AI (P)`
+                : '100% Offline Local LLM — click to select a local model (P)'
             }
           >
             <WifiOff size={15} />
@@ -115,10 +138,12 @@ export const Header: React.FC<HeaderProps> = ({
             className={`btn btn-sm header-icon-mobile ${hasClientApiKey ? 'btn-secondary' : 'btn-teal'}`}
             onClick={onOpenApiKey}
             aria-label={hasClientApiKey ? 'Manage AI mode and Gemini API key' : 'Set AI mode or Gemini API key'}
+            aria-keyshortcuts="p"
+            data-action="open-ai-settings"
             title={
               hasClientApiKey
-                ? 'Manage Gemini API key or switch to Offline Local LLM'
-                : 'Add Gemini API key or switch to Offline Local LLM'
+                ? 'Manage Gemini API key or switch to Offline Local LLM (P)'
+                : 'Add Gemini API key or switch to Offline Local LLM (P)'
             }
           >
             <KeyRound size={15} />
@@ -131,7 +156,9 @@ export const Header: React.FC<HeaderProps> = ({
             className="btn btn-secondary btn-sm header-icon-mobile"
             onClick={onOpenApiKey}
             aria-label="AI Mode settings"
-            title="AI Mode settings — using Cloud Gemini (default). Click to switch to Offline Local LLM."
+            aria-keyshortcuts="p"
+            data-action="open-ai-settings"
+            title="AI Mode settings — using Cloud Gemini (default). Click to switch to Offline Local LLM (P)."
           >
             <Cpu size={15} />
             <span className="hide-mobile">AI Mode</span>
@@ -144,10 +171,12 @@ export const Header: React.FC<HeaderProps> = ({
           className="btn btn-secondary btn-sm header-icon-mobile"
           onClick={onOpenUpload}
           aria-label="Upload or import lecture"
+          aria-keyshortcuts="u"
+          data-action="open-upload"
           title={
             isOfflineMode
-              ? 'Add local video/audio + transcript or import .lectura.zip bundle'
-              : 'Upload MP4 video, MP3 audio, podcast, or .lectura.zip bundle'
+              ? 'Add local video/audio + transcript or import .lectura.zip bundle (U)'
+              : 'Upload MP4 video, MP3 audio, podcast, or .lectura.zip bundle (U)'
           }
         >
           <Plus size={16} />
@@ -177,6 +206,7 @@ export const Header: React.FC<HeaderProps> = ({
                 onClick={onSignOut}
                 title="Sign out"
                 aria-label="Sign out"
+                data-action="sign-out"
                 style={{ display: 'grid', placeItems: 'center', width: 26, height: 26, borderRadius: '50%' }}
               >
                 <LogOut size={14} />
@@ -188,6 +218,7 @@ export const Header: React.FC<HeaderProps> = ({
               type="button"
               className="btn btn-primary btn-sm header-signin-btn"
               onClick={onSignIn}
+              data-action="sign-in"
             >
               <UserIcon size={14} />
               <span>Sign in</span>

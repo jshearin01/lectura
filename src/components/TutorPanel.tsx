@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   Bookmark,
   BookmarkCheck,
@@ -16,6 +16,7 @@ import {
   Play,
   Radio,
   RefreshCw,
+  RotateCcw,
   Send,
   SlidersHorizontal,
   Square,
@@ -45,10 +46,39 @@ import {
 } from '../lib/liveAudioEngine';
 import { RichMarkdown } from './RichMarkdown';
 
+export interface TutorPanelHandle {
+  focusComposer: () => void;
+  setDraft: (text: string) => void;
+  askQuestion: (text: string) => Promise<void>;
+  setPanelTab: (tab: 'active' | 'history') => void;
+  toggleHistoryTab: () => 'active' | 'history';
+  startLiveVoice: () => Promise<void>;
+  stopLiveVoice: () => Promise<void>;
+  toggleLiveMute: () => boolean;
+  stopAudio: () => Promise<void>;
+  speakMessage: (idOrIndex?: string | number) => Promise<boolean>;
+  refreshVideoFrame: () => void;
+  doneAndResume: () => Promise<void>;
+  dismissLightbox: () => boolean;
+  getState: () => {
+    panelTab: 'active' | 'history';
+    isSendingChat: boolean;
+    speakingMsgId: string | null;
+    liveStatus: LiveStatus;
+    liveMuted: boolean;
+    isFrameLightboxOpen: boolean;
+  };
+}
+
 interface TutorPanelProps {
   lecture: LectureRecord;
   isVideo: boolean;
   isFullscreen?: boolean;
+  isTutorResized?: boolean;
+  isResizingTutor?: boolean;
+  onStartTutorResize?: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onTutorResizeKeyDown?: (e: React.KeyboardEvent<HTMLDivElement>) => void;
+  onResetTutorWidth?: () => void;
   includeVideoFrame: boolean;
   capturedFrame: CapturedVideoFrame | null;
   currentTimeSec: number;
@@ -106,10 +136,15 @@ const VIDEO_STARTER_PROMPTS = [
   'How does this connect to earlier points?',
 ];
 
-export const TutorPanel: React.FC<TutorPanelProps> = ({
+export const TutorPanel = forwardRef<TutorPanelHandle, TutorPanelProps>(({
   lecture,
   isVideo,
   isFullscreen = false,
+  isTutorResized = false,
+  isResizingTutor = false,
+  onStartTutorResize,
+  onTutorResizeKeyDown,
+  onResetTutorWidth,
   includeVideoFrame,
   capturedFrame,
   currentTimeSec,
@@ -151,7 +186,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   onSelectThread,
   onDeleteThread,
   onNotify,
-}) => {
+}, ref) => {
   const [panelTab, setPanelTab] = useState<'active' | 'history'>('active');
   const [showMobileTune, setShowMobileTune] = useState(false);
   const [isFrameLightboxOpen, setIsFrameLightboxOpen] = useState(false);
@@ -171,6 +206,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
   const [audioLevels, setAudioLevels] = useState({ input: 0, output: 0 });
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const tutorVoiceEnabledRef = useRef(tutorVoiceEnabled);
   tutorVoiceEnabledRef.current = tutorVoiceEnabled;
   const ttsTokenRef = useRef(0);
@@ -999,6 +1035,87 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
     onResumeLecture();
   };
 
+  useImperativeHandle(ref, () => ({
+    focusComposer: () => {
+      setPanelTab('active');
+      window.setTimeout(() => {
+        composerInputRef.current?.focus();
+      }, 0);
+    },
+    setDraft: (text: string) => {
+      setPanelTab('active');
+      setDraftInput(text);
+    },
+    askQuestion: async (text: string) => {
+      setPanelTab('active');
+      await sendChatQuestion(text);
+    },
+    setPanelTab: (tab: 'active' | 'history') => {
+      setPanelTab(tab);
+    },
+    toggleHistoryTab: () => {
+      const next: 'active' | 'history' = panelTab === 'history' ? 'active' : 'history';
+      setPanelTab(next);
+      return next;
+    },
+    startLiveVoice: async () => {
+      if (!tutorVoiceEnabledRef.current) {
+        handleSetTutorVoiceEnabled(true);
+      }
+      await startLiveVoice();
+    },
+    stopLiveVoice: async () => {
+      await stopLiveVoice();
+    },
+    toggleLiveMute: () => {
+      const next = !liveMuted;
+      handleToggleLiveMute();
+      return next;
+    },
+    stopAudio: async () => {
+      stopTtsPlayback();
+      if (liveEngineRef.current) {
+        await stopLiveVoice();
+      }
+    },
+    speakMessage: async (idOrIndex?: string | number) => {
+      const assistantMsgs = latestPropsRef.current.activeMessages.filter((m) => m.role === 'assistant');
+      if (assistantMsgs.length === 0) return false;
+      let target: QaMessage | undefined;
+      if (typeof idOrIndex === 'string') {
+        target = assistantMsgs.find((m) => m.id === idOrIndex);
+      } else if (typeof idOrIndex === 'number') {
+        target = assistantMsgs[idOrIndex];
+      } else {
+        target = assistantMsgs[assistantMsgs.length - 1];
+      }
+      if (!target) return false;
+      await speakText(target.text, target.id);
+      return true;
+    },
+    refreshVideoFrame: () => {
+      handleRefreshVideoFrame();
+    },
+    doneAndResume: async () => {
+      await handleDoneAndResume();
+    },
+    dismissLightbox: () => {
+      if (isFrameLightboxOpen) {
+        setIsFrameLightboxOpen(false);
+        return true;
+      }
+      return false;
+    },
+    getState: () => ({
+      panelTab,
+      isSendingChat,
+      speakingMsgId,
+      liveStatus,
+      liveMuted,
+      isFrameLightboxOpen,
+    }),
+  }));
+
   const orbScale = 1 + Math.max(audioLevels.input, audioLevels.output) * 0.42;
   const shortLocalModel =
     localLlmConfig.model.length > 20
@@ -1007,6 +1124,24 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
   return (
     <aside className="tutor-column" aria-label="AI Lecture Tutor">
+      {onStartTutorResize && (
+        <div
+          className={`tutor-resize-handle${isResizingTutor ? ' active' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Drag to resize AI tutor panel, or double-click to reset width"
+          aria-keyshortcuts="= - Shift+0"
+          data-action="resize-tutor-handle"
+          tabIndex={0}
+          title="Drag left to expand tutor panel (= / -, double-click or Shift+0 to reset)"
+          onPointerDown={onStartTutorResize}
+          onKeyDown={onTutorResizeKeyDown}
+          onDoubleClick={onResetTutorWidth}
+        >
+          <span className="tutor-resize-grip" aria-hidden="true" />
+        </div>
+      )}
+
       {/* Exact Playback Context Anchor Bar (collapsible settings drawer on mobile) */}
       <div className={`tutor-anchor-card ${showMobileTune ? 'tune-open' : ''}`}>
         <div className="anchor-top-row">
@@ -1022,8 +1157,24 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           </span>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {isTutorResized && onResetTutorWidth && (
+              <button
+                id="btn-reset-tutor-width"
+                type="button"
+                className="btn btn-secondary btn-sm tutor-reset-width-btn"
+                onClick={onResetTutorWidth}
+                title="Reset tutor panel to default width (Shift+0)"
+                aria-label="Reset tutor panel width"
+                aria-keyshortcuts="Shift+0"
+                data-action="reset-tutor-width"
+              >
+                <RotateCcw size={12} />
+                <span>Reset width</span>
+              </button>
+            )}
             {activeMessages.length > 0 && (
               <button
+                id="btn-new-thread"
                 type="button"
                 className="btn btn-ghost btn-sm"
                 style={{ minHeight: 28, fontSize: '0.74rem', padding: '0 8px' }}
@@ -1031,7 +1182,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   liveResumptionRef.current = null;
                   onStartFreshThread();
                 }}
-                title="Start a fresh Q&A thread at this timestamp"
+                aria-keyshortcuts="n"
+                data-action="new-thread"
+                title="Start a fresh Q&A thread at this timestamp (N)"
               >
                 New
               </button>
@@ -1042,6 +1195,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               onClick={() => setShowMobileTune((v) => !v)}
               aria-expanded={showMobileTune}
               aria-label="Tutor settings"
+              data-action="toggle-mobile-tune"
             >
               <SlidersHorizontal size={13} />
               <span>Tune</span>
@@ -1053,6 +1207,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 style={{ width: 28, height: 28 }}
                 onClick={onCloseFullscreenTutor}
                 aria-label="Hide AI tutor panel"
+                aria-keyshortcuts="Escape"
+                data-action="close-fullscreen-tutor"
                 title="Hide AI tutor panel (stay in fullscreen)"
               >
                 <X size={16} />
@@ -1071,6 +1227,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               type="button"
               className="frame-thumb-btn"
               onClick={() => setIsFrameLightboxOpen(true)}
+              data-action="preview-video-frame"
               title="Preview the paused video frame shared with the AI tutor"
             >
               <img
@@ -1095,8 +1252,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               className="btn btn-ghost btn-icon"
               style={{ width: 30, height: 30, flexShrink: 0 }}
               onClick={handleRefreshVideoFrame}
-              title="Re-capture current video frame"
+              title="Re-capture current video frame (Shift+G)"
               aria-label="Re-capture current video frame"
+              aria-keyshortcuts="Shift+G"
+              data-action="refresh-video-frame"
             >
               <RefreshCw size={13} />
             </button>
@@ -1110,7 +1269,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               type="button"
               className={`seg-btn ${spoilerMode === 'no-spoilers' ? 'active' : ''}`}
               onClick={() => onSpoilerModeChange('no-spoilers')}
-              title="Only use what has played so far"
+              aria-pressed={spoilerMode === 'no-spoilers'}
+              aria-keyshortcuts="s"
+              data-action="spoiler-no-spoilers"
+              title="Only use what has played so far (S to toggle)"
             >
               <EyeOff size={13} />
               <span>No Spoilers</span>
@@ -1120,7 +1282,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               type="button"
               className={`seg-btn ${spoilerMode === 'full-context' ? 'active' : ''}`}
               onClick={() => onSpoilerModeChange('full-context')}
-              title="Allow tutor to connect earlier and later points in the lecture"
+              aria-pressed={spoilerMode === 'full-context'}
+              aria-keyshortcuts="s"
+              data-action="spoiler-full-context"
+              title="Allow tutor to connect earlier and later points in the lecture (S to toggle)"
             >
               <Eye size={13} />
               <span>Full Context</span>
@@ -1135,6 +1300,10 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 type="button"
                 className={`seg-btn ${tutorStyle === style ? 'active' : ''}`}
                 onClick={() => onTutorStyleChange(style)}
+                aria-pressed={tutorStyle === style}
+                aria-keyshortcuts="t"
+                data-action={`style-${style}`}
+                title={`Tutor style: ${style} (T to cycle)`}
               >
                 {style === 'concise' ? 'Concise' : style === 'socratic' ? 'Socratic' : 'Deep Dive'}
               </button>
@@ -1148,10 +1317,12 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               className={`web-search-toggle ${includeVideoFrame ? 'active' : ''}`}
               onClick={handleToggleVideoFrame}
               aria-pressed={includeVideoFrame}
+              aria-keyshortcuts="g"
+              data-action="toggle-video-frame"
               title={
                 includeVideoFrame
-                  ? 'Automatically sends the paused video frame to the AI tutor'
-                  : 'Paused video frame is not sent (transcript-only mode)'
+                  ? 'Automatically sends the paused video frame to the AI tutor (G)'
+                  : 'Paused video frame is not sent (transcript-only mode) (G)'
               }
             >
               {includeVideoFrame ? <Camera size={13} /> : <CameraOff size={13} />}
@@ -1166,10 +1337,12 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               className={`web-search-toggle ${effectiveWebSearch ? 'active' : ''}`}
               onClick={handleToggleWebSearch}
               aria-pressed={effectiveWebSearch}
+              aria-keyshortcuts="w"
+              data-action="toggle-web-search"
               title={
                 effectiveWebSearch
-                  ? 'Live Voice and Chat can search Google for external facts & background context'
-                  : 'Allow Live Voice and Chat to optionally search Google for outside context'
+                  ? 'Live Voice and Chat can search Google for external facts & background context (W)'
+                  : 'Allow Live Voice and Chat to optionally search Google for outside context (W)'
               }
             >
               <Globe size={13} />
@@ -1184,10 +1357,12 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               className={`web-search-toggle ${tutorVoiceEnabled ? 'active' : ''}`}
               onClick={() => handleSetTutorVoiceEnabled(!tutorVoiceEnabled)}
               aria-pressed={tutorVoiceEnabled}
+              aria-keyshortcuts="v"
+              data-action="toggle-tutor-voice"
               title={
                 tutorVoiceEnabled
-                  ? 'Tutor voice is on — click to disable all spoken replies and Live Voice'
-                  : 'Tutor voice is off — text-only replies (click to re-enable)'
+                  ? 'Tutor voice is on — click to disable all spoken replies and Live Voice (V)'
+                  : 'Tutor voice is off — text-only replies (click to re-enable) (V)'
               }
             >
               {tutorVoiceEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
@@ -1199,16 +1374,21 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
       {/* Mode Switcher */}
       <div className="tutor-mode-bar">
-        <div className="mode-tabs">
+        <div className="mode-tabs" role="tablist" aria-label="Tutor interaction modes">
           {!isOfflineMode && (
             <button
               id="btn-mode-live"
               type="button"
+              role="tab"
+              aria-selected={panelTab === 'active' && effectiveInteractionMode === 'live'}
+              aria-keyshortcuts="Alt+1"
+              data-action="mode-live"
               className={`mode-tab ${panelTab === 'active' && effectiveInteractionMode === 'live' ? 'active' : ''}`}
               onClick={() => {
                 setPanelTab('active');
                 onInteractionModeChange('live');
               }}
+              title="Live Voice mode (Alt+1)"
             >
               <Radio size={14} />
               <span>Live Voice</span>
@@ -1218,12 +1398,17 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           <button
             id="btn-mode-chat"
             type="button"
+            role="tab"
+            aria-selected={panelTab === 'active' && effectiveInteractionMode === 'chat'}
+            aria-keyshortcuts="Alt+2"
+            data-action="mode-chat"
             className={`mode-tab ${panelTab === 'active' && effectiveInteractionMode === 'chat' ? 'active' : ''}`}
             onClick={() => {
               if (isLiveRunning) void stopLiveVoice();
               setPanelTab('active');
               if (!isOfflineMode) onInteractionModeChange('chat');
             }}
+            title="Voice & Text chat mode (Alt+2)"
           >
             <MessageSquare size={14} />
             <span>{isOfflineMode ? 'Text Chat' : 'Voice & Text'}</span>
@@ -1232,8 +1417,13 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           <button
             id="btn-tab-history"
             type="button"
+            role="tab"
+            aria-selected={panelTab === 'history'}
+            aria-keyshortcuts="Alt+3"
+            data-action="tab-history"
             className={`mode-tab ${panelTab === 'history' ? 'active' : ''}`}
             onClick={() => setPanelTab(panelTab === 'history' ? 'active' : 'history')}
+            title="Saved Q&As (Alt+3)"
           >
             <History size={14} />
             <span>Q&amp;As ({threads.length})</span>
@@ -1245,7 +1435,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               type="button"
               className="local-model-pill"
               onClick={onOpenApiKey}
-              title="100% Offline Local LLM (Text Only) — click to change model or switch back to Cloud AI"
+              data-action="open-ai-settings"
+              title="100% Offline Local LLM (Text Only) — click to change model or switch back to Cloud AI (P)"
             >
               <Cpu size={12} />
               <span>{shortLocalModel || 'Select model'}</span>
@@ -1266,6 +1457,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
             type="button"
             className="btn btn-primary btn-sm"
             onClick={onOpenApiKey}
+            data-action="open-ai-settings"
           >
             {isOfflineMode ? 'Configure Local LLM' : 'Set AI Key'}
           </button>
@@ -1285,11 +1477,13 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => void onSaveCurrentThread()}
+                aria-keyshortcuts="Shift+B"
+                data-action="save-thread"
                 title={
                   isLocalLibraryMode
-                    ? 'Save Q&A marker on this device'
+                    ? 'Save Q&A marker on this device (Shift+B)'
                     : isSignedIn
-                      ? 'Save Q&A marker'
+                      ? 'Save Q&A marker (Shift+B)'
                       : 'Sign in with Google to save Q&A marker'
                 }
               >
@@ -1317,6 +1511,9 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               type="button"
               className="btn btn-teal btn-sm"
               onClick={() => void handleDoneAndResume()}
+              aria-keyshortcuts="Shift+R"
+              data-action="resume-lecture"
+              title="Stop tutor audio and resume lecture (Shift+R)"
             >
               <Play size={13} />
               <span>Resume</span>
@@ -1341,6 +1538,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               <div
                 key={thread.id}
                 className={`thread-card ${activeThreadId === thread.id ? 'active' : ''}`}
+                data-action="select-thread"
+                data-thread-id={thread.id}
                 onClick={() => {
                   onSelectThread(thread);
                   setPanelTab('active');
@@ -1369,6 +1568,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                       style={{ padding: 4, borderRadius: 6 }}
                       title="Delete Q&A marker"
                       aria-label="Delete Q&A marker"
+                      data-action="delete-thread"
+                      data-thread-id={thread.id}
                       onClick={(e) => {
                         e.stopPropagation();
                         void onDeleteThread(thread.id);
@@ -1400,6 +1601,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 <button
                   id="btn-live-orb"
                   type="button"
+                  data-action="live-orb"
                   className={`voice-orb-btn ${
                     liveStatus === 'speaking'
                       ? 'speaking'
@@ -1458,6 +1660,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                     type="button"
                     className="btn btn-secondary btn-sm"
                     onClick={handleToggleLiveMute}
+                    aria-pressed={liveMuted}
+                    data-action="live-mute"
                   >
                     {liveMuted ? <MicOff size={14} /> : <Mic size={14} />}
                     <span>{liveMuted ? 'Unmute' : 'Mute'}</span>
@@ -1467,6 +1671,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                     type="button"
                     className="btn btn-secondary btn-sm"
                     onClick={() => void stopLiveVoice()}
+                    aria-keyshortcuts="x"
+                    data-action="live-stop"
                   >
                     <Square size={13} />
                     <span>End</span>
@@ -1515,7 +1721,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               <>
                 {activeMessages.map((msg) => (
                   <div key={msg.id} className={`msg-bubble ${msg.role}`}>
-                    {msg.role === 'assistant' ? (
+                    {msg.role === 'assistant' && msg.mode !== 'live' ? (
                       <RichMarkdown text={msg.text} />
                     ) : (
                       <div>{msg.text}</div>
@@ -1583,7 +1789,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
                 {liveOutputDraft && (
                   <div className="msg-bubble assistant streaming">
-                    <RichMarkdown text={liveOutputDraft} />
+                    <div>{liveOutputDraft}</div>
                     <div className="msg-footer">
                       <span>Speaking live...</span>
                     </div>
@@ -1621,8 +1827,11 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               <div className="composer-meta-row">
                 <label className="toggle-inline">
                   <input
+                    id="checkbox-speak-replies"
                     type="checkbox"
                     checked={tutorVoiceEnabled}
+                    data-action="toggle-speak-replies"
+                    aria-keyshortcuts="v"
                     onChange={(e) => {
                       handleSetTutorVoiceEnabled(e.target.checked);
                     }}
@@ -1632,9 +1841,13 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
 
                 {speakingMsgId && (
                   <button
+                    id="btn-stop-tts"
                     type="button"
                     className="speak-mini-btn"
                     onClick={stopTtsPlayback}
+                    aria-keyshortcuts="x"
+                    data-action="stop-tts"
+                    title="Stop tutor audio (X)"
                   >
                     <VolumeX size={12} />
                     <span>Stop audio</span>
@@ -1658,6 +1871,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   onClick={() => void toggleTurnVoiceRecord()}
                   disabled={isTranscribingVoice || isSendingChat}
                   aria-label={isRecordingVoice ? 'Stop voice recording' : 'Speak a question'}
+                  aria-pressed={isRecordingVoice}
+                  data-action="turn-mic"
                   title={isRecordingVoice ? 'Tap to send spoken question' : 'Speak your question'}
                 >
                   {isRecordingVoice ? <Square size={18} /> : <Mic size={19} />}
@@ -1665,15 +1880,19 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
               )}
 
               <textarea
+                ref={composerInputRef}
                 id="input-tutor-question"
                 className="composer-input"
                 rows={1}
+                aria-label="Ask the AI tutor a question"
+                aria-keyshortcuts="c"
+                data-action="tutor-input"
                 placeholder={
                   isTranscribingVoice
                     ? 'Transcribing your voice...'
                     : !isOfflineMode && effectiveInteractionMode === 'live' && isLiveRunning
                       ? 'Or type a term/question into the live call...'
-                      : `Ask about Sentence #${lecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0}...`
+                      : `Ask about Sentence #${lecture.sentences.length > 0 ? currentSentenceIndex + 1 : 0}... (C)`
                 }
                 value={draftInput}
                 onChange={(e) => setDraftInput(e.target.value)}
@@ -1692,6 +1911,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   className="send-btn stop-btn"
                   onClick={stopLocalGeneration}
                   aria-label="Stop generating"
+                  data-action="stop-generation"
                   title="Stop local model generation"
                 >
                   <Square size={16} />
@@ -1703,6 +1923,7 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                   className="send-btn"
                   disabled={!draftInput.trim() || isSendingChat}
                   aria-label="Send question"
+                  data-action="send-question"
                 >
                   <Send size={18} />
                 </button>
@@ -1734,6 +1955,8 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
                 className="btn btn-icon btn-ghost"
                 onClick={() => setIsFrameLightboxOpen(false)}
                 aria-label="Close frame preview"
+                aria-keyshortcuts="Escape"
+                data-action="close-frame-preview"
               >
                 <X size={19} />
               </button>
@@ -1756,4 +1979,6 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       )}
     </aside>
   );
-};
+});
+
+TutorPanel.displayName = 'TutorPanel';

@@ -1,4 +1,6 @@
 import React from 'react';
+import { CodeBlock } from './CodeBlock';
+import { MermaidDiagram } from './MermaidDiagram';
 
 interface RichMarkdownProps {
   text: string;
@@ -453,24 +455,36 @@ function renderBlocks(markdown: string, keyPrefix: string): React.ReactNode[] {
       const fenceLen = fenceMatch[1].length;
       const lang = fenceMatch[2] || '';
       const codeLines: string[] = [];
+      let isClosed = false;
       i++;
       while (i < lines.length) {
         const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
         if (closeRe.test(lines[i])) {
+          isClosed = true;
           i++;
           break;
         }
         codeLines.push(lines[i]);
         i++;
       }
-      blocks.push(
-        <div key={`${keyPrefix}-code-${blockIdx++}`} className="rich-md-code-block">
-          {lang && <div className="rich-md-code-lang">{lang}</div>}
-          <pre>
-            <code>{codeLines.join('\n')}</code>
-          </pre>
-        </div>
-      );
+      const codeText = codeLines.join('\n');
+      if (lang.toLowerCase() === 'mermaid') {
+        blocks.push(
+          <MermaidDiagram
+            key={`${keyPrefix}-mmd-${blockIdx++}`}
+            code={codeText}
+            isStreaming={!isClosed}
+          />
+        );
+      } else {
+        blocks.push(
+          <CodeBlock
+            key={`${keyPrefix}-code-${blockIdx++}`}
+            code={codeText}
+            language={lang}
+          />
+        );
+      }
       continue;
     }
 

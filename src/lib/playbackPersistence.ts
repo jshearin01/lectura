@@ -15,6 +15,7 @@ export interface PersistedPlaybackState {
   includeVideoFrame: boolean;
   transcriptCollapsed: boolean;
   tutorVoiceEnabled: boolean;
+  tutorPanelWidthPx: number | null;
   positionsByLecture: Record<string, number>;
   updatedAt: number;
 }
@@ -31,6 +32,7 @@ const DEFAULT_STATE: PersistedPlaybackState = {
   includeVideoFrame: true,
   transcriptCollapsed: false,
   tutorVoiceEnabled: true,
+  tutorPanelWidthPx: null,
   positionsByLecture: {},
   updatedAt: 0,
 };
@@ -56,6 +58,13 @@ export function loadPersistedPlayback(): PersistedPlaybackState {
       includeVideoFrame: typeof parsed.includeVideoFrame === 'boolean' ? parsed.includeVideoFrame : true,
       transcriptCollapsed: Boolean(parsed.transcriptCollapsed),
       tutorVoiceEnabled: typeof parsed.tutorVoiceEnabled === 'boolean' ? parsed.tutorVoiceEnabled : true,
+      tutorPanelWidthPx:
+        typeof parsed.tutorPanelWidthPx === 'number' &&
+        Number.isFinite(parsed.tutorPanelWidthPx) &&
+        parsed.tutorPanelWidthPx >= 350 &&
+        parsed.tutorPanelWidthPx <= 2400
+          ? Math.round(parsed.tutorPanelWidthPx)
+          : null,
       positionsByLecture:
         parsed.positionsByLecture && typeof parsed.positionsByLecture === 'object'
           ? parsed.positionsByLecture

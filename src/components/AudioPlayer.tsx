@@ -91,7 +91,9 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             onClick={onTogglePlay}
             disabled={!hasAudio}
             aria-label={isPlaying ? 'Pause lecture' : 'Play lecture'}
-            title="Play / Pause (Space)"
+            aria-keyshortcuts="Space k"
+            data-action="toggle-play"
+            title="Play / Pause (Space / K)"
           >
             {isPlaying ? <Pause size={20} /> : <Play size={20} style={{ marginLeft: 2 }} />}
           </button>
@@ -103,7 +105,9 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             onClick={() => onSkip(-10)}
             disabled={!hasAudio}
             aria-label="Rewind 10 seconds"
-            title="Rewind 10s (Left Arrow)"
+            aria-keyshortcuts="ArrowLeft j"
+            data-action="skip-back"
+            title="Rewind 10s (Left Arrow / J)"
           >
             <RotateCcw size={17} />
           </button>
@@ -115,7 +119,9 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             onClick={() => onSkip(10)}
             disabled={!hasAudio}
             aria-label="Forward 10 seconds"
-            title="Forward 10s (Right Arrow)"
+            aria-keyshortcuts="ArrowRight l"
+            data-action="skip-forward"
+            title="Forward 10s (Right Arrow / L)"
           >
             <RotateCw size={17} />
           </button>
@@ -125,7 +131,10 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             type="button"
             className="speed-btn"
             onClick={onCycleRate}
-            title="Playback speed"
+            aria-label={`Playback speed ${playbackRate}x`}
+            aria-keyshortcuts="r"
+            data-action="cycle-speed"
+            title="Cycle playback speed (R or keys 0–5)"
           >
             {playbackRate}x
           </button>
@@ -140,6 +149,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           type="button"
           className={`btn ${isLiveActive ? 'btn-teal' : 'btn-primary'} interrupt-cta`}
           onClick={onPauseAndAsk}
+          aria-keyshortcuts="i"
+          data-action="pause-and-ask"
           title="Pause recording and ask the AI tutor (Shortcut: I)"
         >
           {isOfflineMode ? <MessageSquare size={16} /> : <Mic size={16} />}
@@ -153,7 +164,25 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onKeyDown={(e) => {
+          if (!hasAudio) return;
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            onSkip(-5);
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            onSkip(5);
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            onSeek(0);
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            onSeek(safeDuration);
+          }
+        }}
         role="slider"
+        tabIndex={0}
+        data-action="seek-timeline"
         aria-label="Audio playback timeline"
         aria-valuemin={0}
         aria-valuemax={Math.round(safeDuration)}
@@ -171,6 +200,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                 type="button"
                 className={`timeline-pin ${activeThreadId === thread.id ? 'active' : ''}`}
                 style={{ left: `${leftPct}%` }}
+                data-action="select-thread-pin"
+                data-thread-id={thread.id}
                 title={`Q&A at ${formatTime(thread.anchorTimeSec)} (Sentence #${thread.anchorSentenceIndex + 1}): ${thread.title}`}
                 aria-label={`Jump to Q&A marker at ${formatTime(thread.anchorTimeSec)}`}
                 onClick={(e) => {
@@ -190,7 +221,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         <span>
           {threads.length > 0
             ? `${threads.length} Q&A ${threads.length === 1 ? 'marker' : 'markers'} on timeline`
-            : 'Space play · ←/→ 10s · I to interrupt'}
+            : 'Space play · ←/→ 10s · I ask · ? shortcuts'}
         </span>
       </div>
     </section>

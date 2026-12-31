@@ -1,7 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { Lock, MessageSquare, Search, Sparkles } from 'lucide-react';
 import type { QaThreadRecord, SpoilerMode, TranscriptSentence } from '../types';
 import { formatTime } from '../lib/transcriptParser';
+
+export interface TranscriptViewHandle {
+  focusSearch: () => void;
+  setSearchQuery: (query: string) => void;
+  setAutoFollow: (enabled: boolean) => void;
+  toggleAutoFollow: () => boolean;
+  getState: () => { searchQuery: string; autoFollow: boolean };
+}
 
 interface TranscriptViewProps {
   sentences: TranscriptSentence[];
@@ -14,7 +22,7 @@ interface TranscriptViewProps {
   onOpenSentenceThread: (thread: QaThreadRecord) => void;
 }
 
-export const TranscriptView: React.FC<TranscriptViewProps> = ({
+export const TranscriptView = forwardRef<TranscriptViewHandle, TranscriptViewProps>(({
   sentences,
   currentSentenceIndex,
   isPlaying,
@@ -23,10 +31,28 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   onSeekToSentence,
   onAskAboutSentence,
   onOpenSentenceThread,
-}) => {
+}, ref) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [autoFollow, setAutoFollow] = useState(true);
   const activeRowRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const stateRef = useRef({ searchQuery, autoFollow });
+  stateRef.current = { searchQuery, autoFollow };
+
+  useImperativeHandle(ref, () => ({
+    focusSearch: () => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    },
+    setSearchQuery: (q: string) => setSearchQuery(q),
+    setAutoFollow: (enabled: boolean) => setAutoFollow(enabled),
+    toggleAutoFollow: () => {
+      const next = !stateRef.current.autoFollow;
+      setAutoFollow(next);
+      return next;
+    },
+    getState: () => ({ ...stateRef.current }),
+  }), []);
 
   const threadsBySentence = useMemo(() => {
     const map = new Map<number, QaThreadRecord[]>();
@@ -62,9 +88,13 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         <label className="search-box" aria-label="Search transcript">
           <Search size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
           <input
+            ref={searchInputRef}
             id="input-transcript-search"
             type="search"
-            placeholder="Search transcript..."
+            placeholder="Search transcript... (/)"
+            aria-label="Search transcript"
+            aria-keyshortcuts="/"
+            data-action="transcript-search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -75,7 +105,10 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
           type="button"
           className={`btn btn-sm ${autoFollow ? 'btn-secondary' : 'btn-ghost'}`}
           onClick={() => setAutoFollow((v) => !v)}
-          title="Keep the playing sentence centered in view"
+          aria-pressed={autoFollow}
+          aria-keyshortcuts="a"
+          data-action="toggle-autofollow"
+          title="Keep the playing sentence centered in view (A)"
         >
           <span>{autoFollow ? 'Auto-scroll: On' : 'Auto-scroll: Off'}</span>
         </button>
@@ -103,6 +136,9 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                 onClick={() => onSeekToSentence(sentence)}
                 role="button"
                 tabIndex={0}
+                data-action="seek-sentence"
+                data-sentence-index={sentence.index}
+                aria-current={isActive ? 'true' : undefined}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
@@ -140,7 +176,11 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                     <button
                       type="button"
                       className="qa-pill-badge"
+                      data-action="open-sentence-thread"
+                      data-sentence-index={sentence.index}
+                      data-thread-id={sentenceThreads[0].id}
                       title="Open Q&A thread pinned to this sentence"
+                      aria-label={`Open ${sentenceThreads.length} Q&A threads for sentence ${sentence.index + 1}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenSentenceThread(sentenceThreads[0]);
@@ -154,6 +194,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                   <button
                     type="button"
                     className="ask-line-btn"
+                    data-action="ask-sentence"
+                    data-sentence-index={sentence.index}
                     title={`Pause and ask about sentence #${sentence.index + 1}`}
                     aria-label={`Ask AI about sentence ${sentence.index + 1}`}
                     onClick={(e) => {
@@ -171,4 +213,6 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       </div>
     </>
   );
-};
+});
+
+TranscriptView.displayName = 'TranscriptView';

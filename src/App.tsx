@@ -58,16 +58,22 @@ import {
 } from './lib/playbackPersistence';
 import { loadPendingTranscribeJob } from './lib/chunkedTranscriber';
 import { loadLocalPodcastFeeds, saveLocalPodcastFeeds } from './lib/podcastClient';
+import {
+  createLecturaAgentBridge,
+  type LecturaActionHandler,
+  type LecturaStateSnapshot,
+} from './lib/agentBridge';
 import { Header } from './components/Header';
 import { AudioPlayer } from './components/AudioPlayer';
 import { VideoPlayer } from './components/VideoPlayer';
 import { MobilePlayerDock } from './components/MobilePlayerDock';
-import { TranscriptView } from './components/TranscriptView';
-import { TutorPanel } from './components/TutorPanel';
+import { TranscriptView, type TranscriptViewHandle } from './components/TranscriptView';
+import { TutorPanel, type TutorPanelHandle } from './components/TutorPanel';
 import { LibraryModal } from './components/LibraryModal';
 import { UploadModal, type UploadModalMode } from './components/UploadModal';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { ExportModal } from './components/ExportModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -192,6 +198,9 @@ export default function App() {
   const [includeVideoFrame, setIncludeVideoFrame] = useState<boolean>(initialSaved.includeVideoFrame);
   const [transcriptCollapsed, setTranscriptCollapsed] = useState<boolean>(initialSaved.transcriptCollapsed);
   const [tutorVoiceEnabled, setTutorVoiceEnabled] = useState<boolean>(initialSaved.tutorVoiceEnabled);
+  const [tutorPanelWidthPx, setTutorPanelWidthPx] = useState<number | null>(initialSaved.tutorPanelWidthPx);
+  const [isResizingTutor, setIsResizingTutor] = useState(false);
+  const workspaceGridRef = useRef<HTMLElement | null>(null);
   const [capturedFrame, setCapturedFrame] = useState<CapturedVideoFrame | null>(null);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [draftMessages, setDraftMessages] = useState<QaMessage[]>([]);
@@ -204,6 +213,7 @@ export default function App() {
   const [mobileView, setMobileView] = useState<'transcript' | 'tutor'>('transcript');
   const [isLibraryOpen, setIsLibraryOpen] = useState(false);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [uploadInitialMode, setUploadInitialMode] = useState<UploadModalMode>('create');
   const [autoResumePendingTx, setAutoResumePendingTx] = useState(false);
   const [exportLectureTarget, setExportLectureTarget] = useState<LectureRecord | null>(null);
@@ -211,6 +221,8 @@ export default function App() {
   const [deferredInstall, setDeferredInstall] = useState<BeforeInstallPromptEvent | null>(null);
   const [showIosInstallTip, setShowIosInstallTip] = useState(false);
   const attachMissingInputRef = useRef<HTMLInputElement | null>(null);
+  const tutorPanelRef = useRef<TutorPanelHandle | null>(null);
+  const transcriptViewRef = useRef<TranscriptViewHandle | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -222,6 +234,143 @@ export default function App() {
       setInteractionMode((prev) => (prev === 'live' ? 'chat' : prev));
     }
   }, []);
+
+  const getTutorWidthBounds = useCallback((gridWidth: number, fullscreen: boolean) => {
+    if (fullscreen) {
+      const defaultW = Math.min(430, Math.max(350, Math.round(gridWidth * 0.34)));
+      const maxW = Math.max(defaultW, Math.round(gridWidth - 320));
+      return { minW: defaultW, maxW };
+    }
+    // Matches default CSS `grid-template-columns: minmax(0, 1.32fr) minmax(360px, 1fr)`
+    const defaultW = Math.max(360, Math.round(gridWidth / 2.32));
+    const maxW = Math.max(defaultW, Math.round(gridWidth - 340));
+    return { minW: defaultW, maxW };
+  }, []);
+
+  const handleResetTutorWidth = useCallback(() => {
+    setTutorPanelWidthPx(null);
+  }, []);
+
+  const setTutorWidthClamped = useCallback(
+    (widthPx: number | null) => {
+      if (widthPx === null) {
+        setTutorPanelWidthPx(null);
+        return;
+      }
+      const gridEl = workspaceGridRef.current;
+      if (!gridEl || window.innerWidth <= 960) return;
+      const { minW, maxW } = getTutorWidthBounds(gridEl.getBoundingClientRect().width, isFullscreen);
+      if (widthPx <= minW + 4 || maxW <= minW) {
+        setTutorPanelWidthPx(null);
+      } else {
+        setTutorPanelWidthPx(Math.min(maxW, Math.round(widthPx)));
+      }
+    },
+    [getTutorWidthBounds, isFullscreen]
+  );
+
+  const stepTutorWidth = useCallback(
+    (deltaPx: number) => {
+      const gridEl = workspaceGridRef.current;
+      if (!gridEl || window.innerWidth <= 960) return;
+      const { minW, maxW } = getTutorWidthBounds(gridEl.getBoundingClientRect().width, isFullscreen);
+      if (maxW <= minW) return;
+      setTutorPanelWidthPx((prev) => {
+        const next = (prev ?? minW) + deltaPx;
+        if (next <= minW + 4) return null;
+        return Math.min(maxW, Math.round(next));
+      });
+    },
+    [getTutorWidthBounds, isFullscreen]
+  );
+
+  const handleStartTutorResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || window.innerWidth <= 960) return;
+      const gridEl = workspaceGridRef.current;
+      if (!gridEl) return;
+
+      e.preventDefault();
+      const gridRect = gridEl.getBoundingClientRect();
+      const { minW, maxW } = getTutorWidthBounds(gridRect.width, isFullscreen);
+      if (maxW <= minW) return;
+
+      setIsResizingTutor(true);
+      document.body.classList.add('is-resizing-tutor');
+
+      const updateFromClientX = (clientX: number) => {
+        const rawWidth = Math.round(gridRect.right - clientX);
+        if (rawWidth <= minW + 4) {
+          setTutorPanelWidthPx(null);
+        } else {
+          setTutorPanelWidthPx(Math.min(maxW, Math.max(minW, rawWidth)));
+        }
+      };
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        updateFromClientX(moveEvent.clientX);
+      };
+
+      const onPointerUp = () => {
+        setIsResizingTutor(false);
+        document.body.classList.remove('is-resizing-tutor');
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
+    },
+    [getTutorWidthBounds, isFullscreen]
+  );
+
+  const handleTutorResizeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (window.innerWidth <= 960) return;
+      const gridEl = workspaceGridRef.current;
+      if (!gridEl) return;
+      const { minW, maxW } = getTutorWidthBounds(gridEl.getBoundingClientRect().width, isFullscreen);
+
+      if (e.key === 'Home') {
+        e.preventDefault();
+        setTutorPanelWidthPx(null);
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setTutorPanelWidthPx((prev) => Math.min(maxW, (prev ?? minW) + 32));
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setTutorPanelWidthPx((prev) => {
+          const next = (prev ?? minW) - 32;
+          return next <= minW + 4 ? null : next;
+        });
+      }
+    },
+    [getTutorWidthBounds, isFullscreen]
+  );
+
+  // Keep any custom tutor width clamped within viewport bounds when window or fullscreen changes
+  useEffect(() => {
+    const clampWidth = () => {
+      if (window.innerWidth <= 960) return;
+      const gridEl = workspaceGridRef.current;
+      if (!gridEl) return;
+      const { minW, maxW } = getTutorWidthBounds(gridEl.getBoundingClientRect().width, isFullscreen);
+      setTutorPanelWidthPx((prev) => {
+        if (prev === null) return null;
+        if (prev <= minW + 4 || maxW <= minW) return null;
+        return Math.min(maxW, prev);
+      });
+    };
+    clampWidth();
+    window.addEventListener('resize', clampWidth);
+    return () => window.removeEventListener('resize', clampWidth);
+  }, [getTutorWidthBounds, isFullscreen]);
 
   const getActiveMediaEl = useCallback((): HTMLMediaElement | null => {
     return videoRef.current || audioRef.current;
@@ -255,6 +404,10 @@ export default function App() {
         includeVideoFrame: overrides?.includeVideoFrame ?? includeVideoFrame,
         transcriptCollapsed: overrides?.transcriptCollapsed ?? transcriptCollapsed,
         tutorVoiceEnabled: overrides?.tutorVoiceEnabled ?? tutorVoiceEnabled,
+        tutorPanelWidthPx:
+          overrides && 'tutorPanelWidthPx' in overrides
+            ? (overrides.tutorPanelWidthPx ?? null)
+            : tutorPanelWidthPx,
         positionsByLecture: positionsMapRef.current,
         updatedAt: Date.now(),
       });
@@ -271,6 +424,7 @@ export default function App() {
       includeVideoFrame,
       transcriptCollapsed,
       tutorVoiceEnabled,
+      tutorPanelWidthPx,
     ]
   );
 
@@ -310,6 +464,7 @@ export default function App() {
     includeVideoFrame,
     transcriptCollapsed,
     tutorVoiceEnabled,
+    tutorPanelWidthPx,
   ]);
 
   // Auto-open Upload Modal and resume any interrupted transcription on refresh/reopen
@@ -959,67 +1114,88 @@ export default function App() {
     [flashVideoOsd]
   );
 
-  // Desktop keyboard shortcuts
-  useEffect(() => {
-    const FULLSCREEN_SPEED_MAP: Record<string, number> = {
-      '0': 0.75,
-      '1': 1,
-      '2': 1.25,
-      '3': 1.5,
-      '4': 1.75,
-      '5': 2,
-    };
+  const setMediaMuted = useCallback(
+    (muted: boolean) => {
+      const el = getActiveMediaEl();
+      if (!el) return;
+      el.muted = muted;
+      if (isActiveVideo) flashVideoOsd(muted ? 'Muted' : 'Unmuted');
+    },
+    [getActiveMediaEl, isActiveVideo, flashVideoOsd]
+  );
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (isLibraryOpen || isUploadOpen || isApiKeyOpen || Boolean(exportLectureTarget)) return;
+  const toggleMediaMute = useCallback(() => {
+    const el = getActiveMediaEl();
+    if (!el) return;
+    setMediaMuted(!el.muted);
+  }, [getActiveMediaEl, setMediaMuted]);
 
-      if (e.code === 'Space') {
-        e.preventDefault();
-        togglePlay();
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        skipBy(-10);
-        if (isActiveVideo) flashVideoOsd('« 10s');
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        skipBy(10);
-        if (isActiveVideo) flashVideoOsd('10s »');
-      } else if (e.key.toLowerCase() === 'i') {
-        e.preventDefault();
-        handlePauseAndAsk();
-      } else if (e.key.toLowerCase() === 'f' && isActiveVideo) {
-        e.preventDefault();
-        toggleVideoFullscreen();
-      } else if (document.fullscreenElement && e.key in FULLSCREEN_SPEED_MAP) {
-        e.preventDefault();
-        handleSetPlaybackRate(FULLSCREEN_SPEED_MAP[e.key]);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+  const seekToSentenceIndex = useCallback(
+    (index: number) => {
+      if (!activeLecture || activeLecture.sentences.length === 0) return;
+      const clampedIdx = Math.max(0, Math.min(activeLecture.sentences.length - 1, index));
+      const target = activeLecture.sentences[clampedIdx];
+      if (target) seekTo(target.start);
+    },
+    [activeLecture, seekTo]
+  );
+
+  const cycleTutorStyle = useCallback(() => {
+    const order: TutorStyle[] = ['concise', 'socratic', 'deep-dive'];
+    setTutorStyle((prev) => order[(order.indexOf(prev) + 1) % order.length]);
+  }, []);
+
+  const handleStartFreshThread = useCallback(() => {
+    setActiveThreadId(null);
+    setDraftMessages([]);
+    if (activeLecture) {
+      setDraftAnchor({
+        timeSec: currentTimeSec,
+        sentenceIndex: currentSentenceIndex,
+        text: activeLecture.sentences[currentSentenceIndex]?.text || '',
+      });
+    }
+  }, [activeLecture, currentTimeSec, currentSentenceIndex]);
+
+  const closeAllModals = useCallback((): boolean => {
+    let closed = false;
+    if (isShortcutsOpen) {
+      setIsShortcutsOpen(false);
+      closed = true;
+    }
+    if (isLibraryOpen) {
+      setIsLibraryOpen(false);
+      closed = true;
+    }
+    if (isUploadOpen) {
+      setAutoResumePendingTx(false);
+      setIsUploadOpen(false);
+      closed = true;
+    }
+    if (isApiKeyOpen) {
+      setIsApiKeyOpen(false);
+      closed = true;
+    }
+    if (exportLectureTarget) {
+      setExportLectureTarget(null);
+      closed = true;
+    }
+    if (tutorPanelRef.current?.dismissLightbox()) {
+      closed = true;
+    }
+    if (!closed && isFullscreen && isFullscreenTutorOpen) {
+      setIsFullscreenTutorOpen(false);
+      closed = true;
+    }
+    return closed;
   }, [
-    togglePlay,
-    skipBy,
-    handlePauseAndAsk,
-    toggleVideoFullscreen,
-    handleSetPlaybackRate,
-    flashVideoOsd,
+    isShortcutsOpen,
     isLibraryOpen,
     isUploadOpen,
     isApiKeyOpen,
     exportLectureTarget,
-    isActiveVideo,
+    isFullscreen,
+    isFullscreenTutorOpen,
   ]);
 
   const handleSignIn = useCallback(async (): Promise<User | null> => {
@@ -1693,6 +1869,578 @@ export default function App() {
   const currentSentenceText =
     activeLecture?.sentences[currentSentenceIndex]?.text || '';
 
+  // Keep fresh snapshot + handlers ref for zero-rebind global hotkeys and window.__LECTURA__ CDP bridge
+  const buildStateSnapshot = (): LecturaStateSnapshot => {
+    const mediaEl = getActiveMediaEl();
+    const tutorInternal = tutorPanelRef.current?.getState();
+    const transcriptInternal = transcriptViewRef.current?.getState();
+    const allLectures = demoLecture ? [demoLecture, ...userLectures] : userLectures;
+    const activeModal: LecturaStateSnapshot['ui']['activeModal'] = isShortcutsOpen
+      ? 'shortcuts'
+      : isLibraryOpen
+        ? 'library'
+        : isUploadOpen
+          ? 'upload'
+          : isApiKeyOpen
+            ? 'api-key'
+            : exportLectureTarget
+              ? 'export'
+              : null;
+
+    return {
+      version: '1.0',
+      ready: Boolean(activeLecture),
+      lecture: activeLecture
+        ? {
+            id: activeLecture.id,
+            title: activeLecture.title,
+            speaker: activeLecture.speaker,
+            isVideo: isActiveVideo,
+            durationSec: durationSec || activeLecture.durationSec,
+            sentenceCount: activeLecture.sentences.length,
+            hasMedia: Boolean(audioSrc),
+          }
+        : null,
+      playback: {
+        isPlaying,
+        currentTimeSec: Number(currentTimeSec.toFixed(2)),
+        durationSec: Number((durationSec || activeLecture?.durationSec || 0).toFixed(2)),
+        playbackRate,
+        muted: Boolean(mediaEl?.muted),
+        currentSentenceIndex,
+        currentSentenceText,
+        isFullscreen,
+        isFullscreenTutorOpen,
+      },
+      tutor: {
+        interactionMode: isOfflineMode ? 'chat' : interactionMode,
+        panelTab: tutorInternal?.panelTab ?? 'active',
+        spoilerMode,
+        tutorStyle,
+        webSearchEnabled: isOfflineMode ? false : webSearchEnabled,
+        tutorVoiceEnabled,
+        includeVideoFrame,
+        isOfflineMode,
+        localModel: aiSettings.local.model,
+        isLiveActive,
+        liveStatus: tutorInternal?.liveStatus ?? 'idle',
+        liveMuted: tutorInternal?.liveMuted ?? false,
+        isSendingChat: tutorInternal?.isSendingChat ?? false,
+        speakingMsgId: tutorInternal?.speakingMsgId ?? null,
+        activeThreadId,
+        activeThreadSaved: Boolean(activeSavedThread),
+        messageCount: activeMessages.length,
+        threadCount: lectureThreads.length,
+        messages: activeMessages.map((m) => ({
+          id: m.id,
+          role: m.role,
+          text: m.text,
+          mode: m.mode,
+        })),
+        tutorPanelWidthPx,
+        isTutorResized: tutorPanelWidthPx !== null,
+      },
+      ui: {
+        activeModal,
+        mobileView,
+        transcriptCollapsed,
+        autoFollow: transcriptInternal?.autoFollow ?? true,
+        transcriptSearch: transcriptInternal?.searchQuery ?? '',
+        isSignedIn: Boolean(user),
+      },
+      lectures: allLectures.map((l) => ({
+        id: l.id,
+        title: l.title,
+        speaker: l.speaker,
+        sentenceCount: l.sentences.length,
+        isDemo: Boolean(l.isDemo),
+      })),
+      threads: lectureThreads.map((t) => ({
+        id: t.id,
+        title: t.title,
+        anchorTimeSec: t.anchorTimeSec,
+        anchorSentenceIndex: t.anchorSentenceIndex,
+        messageCount: t.messages.length,
+      })),
+    };
+  };
+
+  const actionHandlers: Record<string, LecturaActionHandler> = {
+    // Playback
+    play: async () => {
+      const el = getActiveMediaEl();
+      if (el && audioSrc) {
+        setResumePromptSec(null);
+        setIsInterruptOpen(false);
+        await el.play();
+      }
+    },
+    pause: () => pauseLecture(),
+    togglePlay: () => togglePlay(),
+    seek: (p) => {
+      const t = Number(p?.timeSec ?? p?.seconds ?? 0);
+      if (Number.isFinite(t)) seekTo(t);
+    },
+    skip: (p) => {
+      const d = Number(p?.deltaSec ?? p?.seconds ?? 0);
+      if (Number.isFinite(d)) skipBy(d);
+    },
+    seekToSentence: (p) => {
+      const idx = Number(p?.index ?? 0);
+      if (Number.isFinite(idx)) seekToSentenceIndex(idx);
+    },
+    prevSentence: () => seekToSentenceIndex(currentSentenceIndex - 1),
+    nextSentence: () => seekToSentenceIndex(currentSentenceIndex + 1),
+    setSpeed: (p) => {
+      const r = Number(p?.rate ?? 1);
+      if (Number.isFinite(r) && r >= 0.5 && r <= 3) handleSetPlaybackRate(r);
+    },
+    cycleSpeed: () => cycleRate(),
+    toggleMute: () => toggleMediaMute(),
+    setMuted: (p) => setMediaMuted(Boolean(p?.muted)),
+    toggleFullscreen: () => toggleVideoFullscreen(),
+
+    // AI Tutor
+    pauseAndAsk: (p) => {
+      const idx = p?.sentenceIndex;
+      if (typeof idx === 'number' && activeLecture?.sentences[idx]) {
+        handlePauseAndAsk(activeLecture.sentences[idx]);
+      } else {
+        handlePauseAndAsk();
+      }
+      if (isOfflineMode || interactionMode !== 'live' || !tutorVoiceEnabled) {
+        tutorPanelRef.current?.focusComposer();
+      }
+    },
+    resumeLecture: async () => {
+      await tutorPanelRef.current?.doneAndResume();
+    },
+    focusComposer: () => {
+      setMobileView('tutor');
+      if (isFullscreen) setIsFullscreenTutorOpen(true);
+      tutorPanelRef.current?.focusComposer();
+    },
+    setDraft: (p) => {
+      setMobileView('tutor');
+      tutorPanelRef.current?.setDraft(String(p?.text ?? ''));
+    },
+    askQuestion: async (p) => {
+      const text = String(p?.text ?? '').trim();
+      if (!text) throw new Error('askQuestion requires { text: string }');
+      setMobileView('tutor');
+      if (isFullscreen) setIsFullscreenTutorOpen(true);
+      await tutorPanelRef.current?.askQuestion(text);
+    },
+    setSpoilerMode: (p) => {
+      const mode = p?.mode === 'full-context' ? 'full-context' : 'no-spoilers';
+      setSpoilerMode(mode);
+    },
+    toggleSpoilerMode: () => {
+      setSpoilerMode((prev) => (prev === 'no-spoilers' ? 'full-context' : 'no-spoilers'));
+    },
+    setTutorStyle: (p) => {
+      const s = p?.style;
+      if (s === 'concise' || s === 'socratic' || s === 'deep-dive') setTutorStyle(s);
+    },
+    cycleTutorStyle: () => cycleTutorStyle(),
+    setInteractionMode: (p) => {
+      if (isOfflineMode) return;
+      const m = p?.mode === 'live' ? 'live' : 'chat';
+      tutorPanelRef.current?.setPanelTab('active');
+      setInteractionMode(m);
+    },
+    setTutorTab: (p) => {
+      const t = p?.tab === 'history' ? 'history' : 'active';
+      tutorPanelRef.current?.setPanelTab(t);
+    },
+    toggleTutorHistory: () => tutorPanelRef.current?.toggleHistoryTab(),
+    setWebSearch: (p) => {
+      if (!isOfflineMode) setWebSearchEnabled(Boolean(p?.enabled));
+    },
+    toggleWebSearch: () => {
+      if (!isOfflineMode) setWebSearchEnabled((v) => !v);
+    },
+    setTutorVoice: (p) => {
+      if (!isOfflineMode) handleTutorVoiceEnabledChange(Boolean(p?.enabled));
+    },
+    toggleTutorVoice: () => {
+      if (!isOfflineMode) handleTutorVoiceEnabledChange(!tutorVoiceEnabled);
+    },
+    setIncludeVideoFrame: (p) => setIncludeVideoFrame(Boolean(p?.enabled)),
+    toggleIncludeVideoFrame: () => setIncludeVideoFrame((v) => !v),
+    refreshVideoFrame: () => tutorPanelRef.current?.refreshVideoFrame(),
+    startLiveVoice: async () => {
+      if (isOfflineMode) throw new Error('Live Voice is unavailable in 100% Offline mode.');
+      setInteractionMode('live');
+      tutorPanelRef.current?.setPanelTab('active');
+      await tutorPanelRef.current?.startLiveVoice();
+    },
+    stopLiveVoice: async () => {
+      await tutorPanelRef.current?.stopLiveVoice();
+    },
+    toggleLiveMute: () => tutorPanelRef.current?.toggleLiveMute(),
+    stopAudio: async () => {
+      await tutorPanelRef.current?.stopAudio();
+    },
+    speakMessage: async (p) => {
+      const idOrIdx =
+        typeof p?.id === 'string' ? p.id : typeof p?.index === 'number' ? p.index : undefined;
+      return tutorPanelRef.current?.speakMessage(idOrIdx) ?? false;
+    },
+    startNewThread: () => handleStartFreshThread(),
+    saveThread: async () => {
+      await handleSaveCurrentThread();
+    },
+    selectThread: (p) => {
+      let target: QaThreadRecord | undefined;
+      if (typeof p?.id === 'string') {
+        target = lectureThreads.find((t) => t.id === p.id);
+      } else if (typeof p?.index === 'number') {
+        target = lectureThreads[p.index];
+      }
+      if (!target) throw new Error('Thread not found.');
+      handleSelectThread(target);
+    },
+    deleteThread: async (p) => {
+      const id = String(p?.id ?? '');
+      if (!id) throw new Error('deleteThread requires { id: string }');
+      await handleDeleteThread(id);
+    },
+
+    // Transcript & Layout
+    setTranscriptSearch: (p) => transcriptViewRef.current?.setSearchQuery(String(p?.query ?? '')),
+    focusTranscriptSearch: () => {
+      setMobileView('transcript');
+      if (isActiveVideo && transcriptCollapsed) setTranscriptCollapsed(false);
+      window.setTimeout(() => transcriptViewRef.current?.focusSearch(), 0);
+    },
+    setAutoScroll: (p) => transcriptViewRef.current?.setAutoFollow(Boolean(p?.enabled)),
+    toggleAutoScroll: () => transcriptViewRef.current?.toggleAutoFollow(),
+    setTranscriptCollapsed: (p) => setTranscriptCollapsed(Boolean(p?.collapsed)),
+    toggleTranscriptCollapsed: () => setTranscriptCollapsed((v) => !v),
+    setTutorWidth: (p) => {
+      const val = p?.widthPx;
+      setTutorWidthClamped(val === null || val === undefined ? null : Number(val));
+    },
+    expandTutorPanel: (p) => stepTutorWidth(Math.abs(Number(p?.deltaPx ?? 64))),
+    shrinkTutorPanel: (p) => stepTutorWidth(-Math.abs(Number(p?.deltaPx ?? 64))),
+    resetTutorWidth: () => handleResetTutorWidth(),
+    setMobileView: (p) => setMobileView(p?.view === 'tutor' ? 'tutor' : 'transcript'),
+
+    // Navigation & Modals
+    selectLecture: (p) => {
+      const all = demoLecture ? [demoLecture, ...userLectures] : userLectures;
+      let target: LectureRecord | undefined;
+      if (typeof p?.id === 'string') target = all.find((l) => l.id === p.id);
+      else if (typeof p?.index === 'number') target = all[p.index];
+      else if (typeof p?.title === 'string') {
+        const q = p.title.toLowerCase();
+        target = all.find((l) => l.title.toLowerCase().includes(q));
+      }
+      if (!target) throw new Error('Lecture not found.');
+      handleSelectLecture(target);
+    },
+    openLibrary: () => {
+      closeAllModals();
+      setIsLibraryOpen(true);
+    },
+    openUpload: (p) => {
+      closeAllModals();
+      const rawMode = String(p?.mode ?? 'create');
+      const mode: UploadModalMode =
+        rawMode === 'podcast' || rawMode === 'podcasts'
+          ? 'podcast'
+          : rawMode === 'import'
+            ? 'import'
+            : 'create';
+      setAutoResumePendingTx(false);
+      setUploadInitialMode(mode);
+      setIsUploadOpen(true);
+    },
+    openExport: () => {
+      if (!activeLecture) return;
+      closeAllModals();
+      setExportLectureTarget(activeLecture);
+    },
+    openApiKey: () => {
+      closeAllModals();
+      setIsApiKeyOpen(true);
+    },
+    openShortcuts: () => {
+      setIsShortcutsOpen((v) => !v);
+    },
+    closeModals: () => closeAllModals(),
+  };
+
+  const automationRef = useRef({
+    buildStateSnapshot,
+    actionHandlers,
+    isActiveVideo,
+    isOfflineMode,
+    isShortcutsOpen,
+    isLibraryOpen,
+    isUploadOpen,
+    isApiKeyOpen,
+    hasExportTarget: Boolean(exportLectureTarget),
+    flashVideoOsd,
+    closeAllModals,
+  });
+  automationRef.current = {
+    buildStateSnapshot,
+    actionHandlers,
+    isActiveVideo,
+    isOfflineMode,
+    isShortcutsOpen,
+    isLibraryOpen,
+    isUploadOpen,
+    isApiKeyOpen,
+    hasExportTarget: Boolean(exportLectureTarget),
+    flashVideoOsd,
+    closeAllModals,
+  };
+
+  // Expose window.__LECTURA__ CDP / browser-agent bridge + lectura:command CustomEvent listener
+  useEffect(() => {
+    const proxyHandlers: Record<string, LecturaActionHandler> = {};
+    for (const key of Object.keys(automationRef.current.actionHandlers)) {
+      proxyHandlers[key] = (payload) => automationRef.current.actionHandlers[key](payload);
+    }
+
+    const bridge = createLecturaAgentBridge(
+      () => automationRef.current.buildStateSnapshot(),
+      proxyHandlers
+    );
+    window.__LECTURA__ = bridge;
+    document.documentElement.dataset.lecturaReady = 'true';
+
+    const onCustomCommand = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ action?: string; payload?: Record<string, unknown> }>).detail;
+      if (detail?.action) {
+        void bridge.dispatch(detail.action, detail.payload);
+      }
+    };
+    window.addEventListener('lectura:command', onCustomCommand);
+
+    return () => {
+      window.removeEventListener('lectura:command', onCustomCommand);
+      delete window.__LECTURA__;
+      delete document.documentElement.dataset.lecturaReady;
+    };
+  }, []);
+
+  // Comprehensive global keyboard shortcuts
+  useEffect(() => {
+    const SPEED_MAP: Record<string, number> = {
+      '0': 0.75,
+      '1': 1,
+      '2': 1.25,
+      '3': 1.5,
+      '4': 1.75,
+      '5': 2,
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const cur = automationRef.current;
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+
+      // Escape always works: close active modal/overlay or blur focused input
+      if (e.key === 'Escape') {
+        if (cur.closeAllModals()) {
+          e.preventDefault();
+          return;
+        }
+        if (isEditable && target) {
+          target.blur();
+          e.preventDefault();
+        }
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey) return;
+      if (isEditable) return;
+
+      const anyModalOpen =
+        cur.isLibraryOpen ||
+        cur.isUploadOpen ||
+        cur.isApiKeyOpen ||
+        cur.hasExportTarget ||
+        cur.isShortcutsOpen;
+
+      // '?' toggles Keyboard Shortcuts modal even when it's open
+      if (e.key === '?' && !e.altKey) {
+        if (!anyModalOpen || cur.isShortcutsOpen) {
+          e.preventDefault();
+          void cur.actionHandlers.openShortcuts();
+        }
+        return;
+      }
+
+      if (anyModalOpen) return;
+
+      // Alt+1 / Alt+2 / Alt+3: Tutor mode & history tabs
+      if (e.altKey) {
+        if (e.key === '1' && !cur.isOfflineMode) {
+          e.preventDefault();
+          void cur.actionHandlers.setInteractionMode({ mode: 'live' });
+        } else if (e.key === '2') {
+          e.preventDefault();
+          void cur.actionHandlers.setInteractionMode({ mode: 'chat' });
+        } else if (e.key === '3') {
+          e.preventDefault();
+          void cur.actionHandlers.toggleTutorHistory();
+        }
+        return;
+      }
+
+      // Shift-modified shortcuts
+      if (e.shiftKey) {
+        const upper = e.key.toUpperCase();
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          void cur.actionHandlers.skip({ deltaSec: -30 });
+          if (cur.isActiveVideo) cur.flashVideoOsd('« 30s');
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          void cur.actionHandlers.skip({ deltaSec: 30 });
+          if (cur.isActiveVideo) cur.flashVideoOsd('30s »');
+          return;
+        }
+        if (upper === 'R') {
+          e.preventDefault();
+          void cur.actionHandlers.resumeLecture();
+          return;
+        }
+        if (upper === 'B') {
+          e.preventDefault();
+          void cur.actionHandlers.saveThread();
+          return;
+        }
+        if (upper === 'G' && cur.isActiveVideo) {
+          e.preventDefault();
+          void cur.actionHandlers.refreshVideoFrame();
+          return;
+        }
+        if (e.code === 'Digit0' || e.key === ')') {
+          e.preventDefault();
+          void cur.actionHandlers.resetTutorWidth();
+          return;
+        }
+        if (e.key === '+') {
+          e.preventDefault();
+          void cur.actionHandlers.expandTutorPanel({ deltaPx: 64 });
+          return;
+        }
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+
+      // Playback
+      if (e.code === 'Space' || lower === 'k') {
+        e.preventDefault();
+        void cur.actionHandlers.togglePlay();
+      } else if (e.key === 'ArrowLeft' || lower === 'j') {
+        e.preventDefault();
+        void cur.actionHandlers.skip({ deltaSec: -10 });
+        if (cur.isActiveVideo) cur.flashVideoOsd('« 10s');
+      } else if (e.key === 'ArrowRight' || lower === 'l') {
+        e.preventDefault();
+        void cur.actionHandlers.skip({ deltaSec: 10 });
+        if (cur.isActiveVideo) cur.flashVideoOsd('10s »');
+      } else if (e.key === ',' || e.key === '[') {
+        e.preventDefault();
+        void cur.actionHandlers.prevSentence();
+      } else if (e.key === '.' || e.key === ']') {
+        e.preventDefault();
+        void cur.actionHandlers.nextSentence();
+      } else if (e.key in SPEED_MAP) {
+        e.preventDefault();
+        void cur.actionHandlers.setSpeed({ rate: SPEED_MAP[e.key] });
+      } else if (lower === 'r') {
+        e.preventDefault();
+        void cur.actionHandlers.cycleSpeed();
+      } else if (lower === 'm') {
+        e.preventDefault();
+        void cur.actionHandlers.toggleMute();
+      } else if (lower === 'f' && cur.isActiveVideo) {
+        e.preventDefault();
+        void cur.actionHandlers.toggleFullscreen();
+      }
+      // AI Tutor
+      else if (lower === 'i') {
+        e.preventDefault();
+        void cur.actionHandlers.pauseAndAsk();
+      } else if (lower === 'c') {
+        e.preventDefault();
+        void cur.actionHandlers.focusComposer();
+      } else if (lower === 'v' && !cur.isOfflineMode) {
+        e.preventDefault();
+        void cur.actionHandlers.toggleTutorVoice();
+      } else if (lower === 's') {
+        e.preventDefault();
+        void cur.actionHandlers.toggleSpoilerMode();
+      } else if (lower === 't') {
+        e.preventDefault();
+        void cur.actionHandlers.cycleTutorStyle();
+      } else if (lower === 'w' && !cur.isOfflineMode) {
+        e.preventDefault();
+        void cur.actionHandlers.toggleWebSearch();
+      } else if (lower === 'g' && cur.isActiveVideo) {
+        e.preventDefault();
+        void cur.actionHandlers.toggleIncludeVideoFrame();
+      } else if (lower === 'n') {
+        e.preventDefault();
+        void cur.actionHandlers.startNewThread();
+      } else if (lower === 'x') {
+        e.preventDefault();
+        void cur.actionHandlers.stopAudio();
+      }
+      // Transcript & Layout
+      else if (e.key === '/') {
+        e.preventDefault();
+        void cur.actionHandlers.focusTranscriptSearch();
+      } else if (lower === 'a') {
+        e.preventDefault();
+        void cur.actionHandlers.toggleAutoScroll();
+      } else if (lower === 'h' && cur.isActiveVideo) {
+        e.preventDefault();
+        void cur.actionHandlers.toggleTranscriptCollapsed();
+      } else if (e.key === '=') {
+        e.preventDefault();
+        void cur.actionHandlers.expandTutorPanel({ deltaPx: 64 });
+      } else if (e.key === '-') {
+        e.preventDefault();
+        void cur.actionHandlers.shrinkTutorPanel({ deltaPx: 64 });
+      }
+      // Navigation & Modals
+      else if (lower === 'o') {
+        e.preventDefault();
+        void cur.actionHandlers.openLibrary();
+      } else if (lower === 'u') {
+        e.preventDefault();
+        void cur.actionHandlers.openUpload();
+      } else if (lower === 'e') {
+        e.preventDefault();
+        void cur.actionHandlers.openExport();
+      } else if (lower === 'p') {
+        e.preventDefault();
+        void cur.actionHandlers.openApiKey();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   return (
     <div
       ref={appShellRef}
@@ -1722,6 +2470,7 @@ export default function App() {
           setUploadInitialMode('create');
           setIsUploadOpen(true);
         }}
+        onOpenShortcuts={() => setIsShortcutsOpen(true)}
         onSignIn={() => void handleSignIn()}
         onSignOut={() => void handleSignOut()}
         canInstallPwa={Boolean(deferredInstall)}
@@ -1769,10 +2518,13 @@ export default function App() {
 
       {/* Clean Mobile Two-Tab Switcher */}
       <nav className="mobile-tabs" aria-label="Workspace sections">
-        <div className="mobile-tabs-pill">
+        <div className="mobile-tabs-pill" role="tablist">
           <button
             id="btn-mobile-tab-lecture"
             type="button"
+            role="tab"
+            aria-selected={mobileView === 'transcript'}
+            data-action="mobile-tab-lecture"
             className={`mobile-tab-btn ${mobileView === 'transcript' ? 'active' : ''}`}
             onClick={() => setMobileView('transcript')}
           >
@@ -1782,6 +2534,9 @@ export default function App() {
           <button
             id="btn-mobile-tab-tutor"
             type="button"
+            role="tab"
+            aria-selected={mobileView === 'tutor'}
+            data-action="mobile-tab-tutor"
             className={`mobile-tab-btn ${mobileView === 'tutor' ? 'active' : ''}`}
             onClick={() => setMobileView('tutor')}
           >
@@ -1794,9 +2549,16 @@ export default function App() {
 
       {/* Main Split Workspace */}
       <main
-        className="workspace-grid"
+        ref={workspaceGridRef}
+        className={`workspace-grid${isResizingTutor ? ' is-resizing' : ''}`}
         data-mobile-view={mobileView}
         data-fs-tutor={isFullscreenTutorOpen ? 'open' : 'closed'}
+        data-tutor-resized={tutorPanelWidthPx !== null ? 'true' : 'false'}
+        style={
+          tutorPanelWidthPx !== null
+            ? ({ '--tutor-custom-width': `${tutorPanelWidthPx}px` } as React.CSSProperties)
+            : undefined
+        }
       >
         {/* Left: Lecture Player (Video or Audio) & Synced Transcript */}
         <section className="lecture-column">
@@ -1830,7 +2592,9 @@ export default function App() {
                   style={{ flexShrink: 0 }}
                   onClick={() => setExportLectureTarget(activeLecture)}
                   aria-label="Export lecture"
-                  title="Export lecture bundle to send to another device"
+                  aria-keyshortcuts="e"
+                  data-action="open-export"
+                  title="Export lecture bundle to send to another device (E)"
                 >
                   <Share2 size={14} />
                   <span className="hide-mobile">Export</span>
@@ -1948,6 +2712,7 @@ export default function App() {
 
               {(!isActiveVideo || !transcriptCollapsed) && (
                 <TranscriptView
+                  ref={transcriptViewRef}
                   sentences={activeLecture.sentences}
                   currentSentenceIndex={currentSentenceIndex}
                   isPlaying={isPlaying}
@@ -1965,9 +2730,15 @@ export default function App() {
         {/* Right: Context-Aware AI Tutor */}
         {activeLecture && (
           <TutorPanel
+            ref={tutorPanelRef}
             lecture={activeLecture}
             isVideo={isActiveVideo}
             isFullscreen={isFullscreen}
+            isTutorResized={tutorPanelWidthPx !== null}
+            isResizingTutor={isResizingTutor}
+            onStartTutorResize={handleStartTutorResize}
+            onTutorResizeKeyDown={handleTutorResizeKeyDown}
+            onResetTutorWidth={handleResetTutorWidth}
             onCloseFullscreenTutor={() => setIsFullscreenTutorOpen(false)}
             includeVideoFrame={includeVideoFrame}
             capturedFrame={capturedFrame}
@@ -2005,15 +2776,7 @@ export default function App() {
             onResumeLecture={resumeLecture}
             onAppendMessages={handleAppendMessages}
             onSaveCurrentThread={handleSaveCurrentThread}
-            onStartFreshThread={() => {
-              setActiveThreadId(null);
-              setDraftMessages([]);
-              setDraftAnchor({
-                timeSec: currentTimeSec,
-                sentenceIndex: currentSentenceIndex,
-                text: activeLecture.sentences[currentSentenceIndex]?.text || '',
-              });
-            }}
+            onStartFreshThread={handleStartFreshThread}
             onSelectThread={handleSelectThread}
             onDeleteThread={handleDeleteThread}
             onNotify={showToast}
@@ -2114,6 +2877,11 @@ export default function App() {
         onSaveKey={handleSaveClientKey}
         onClearKey={handleClearClientKey}
         onSaveAiSettings={handleSaveAiSettings}
+      />
+
+      <ShortcutsModal
+        isOpen={isShortcutsOpen}
+        onClose={() => setIsShortcutsOpen(false)}
       />
 
       {toast && (

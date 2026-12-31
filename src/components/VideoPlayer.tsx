@@ -178,11 +178,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!video) return;
     const onEnterPip = () => setIsPipActive(true);
     const onLeavePip = () => setIsPipActive(false);
+    const onVolumeChange = () => setIsMuted(video.muted || video.volume === 0);
+    setIsMuted(video.muted || video.volume === 0);
     video.addEventListener('enterpictureinpicture', onEnterPip);
     video.addEventListener('leavepictureinpicture', onLeavePip);
+    video.addEventListener('volumechange', onVolumeChange);
     return () => {
       video.removeEventListener('enterpictureinpicture', onEnterPip);
       video.removeEventListener('leavepictureinpicture', onLeavePip);
+      video.removeEventListener('volumechange', onVolumeChange);
     };
   }, [videoRef, src]);
 
@@ -332,6 +336,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   void togglePip();
                 }}
                 aria-label="Toggle Picture-in-Picture"
+                data-action="toggle-pip"
                 title="Picture-in-Picture"
               >
                 <PictureInPicture2 size={15} />
@@ -345,6 +350,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 onToggleFullscreen();
               }}
               aria-label="Fullscreen"
+              aria-keyshortcuts="f"
+              data-action="toggle-fullscreen"
               title="Fullscreen (F)"
             >
               <Maximize2 size={15} />
@@ -518,7 +525,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onClick={onTogglePlay}
               disabled={!hasMedia}
               aria-label={isPlaying ? 'Pause video' : 'Play video'}
-              title="Play / Pause (Space)"
+              aria-keyshortcuts="Space k"
+              data-action="toggle-play"
+              title="Play / Pause (Space / K)"
             >
               {isPlaying ? <Pause size={20} /> : <Play size={20} style={{ marginLeft: 2 }} />}
             </button>
@@ -530,7 +539,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onClick={() => onSkip(-10)}
               disabled={!hasMedia}
               aria-label="Rewind 10 seconds"
-              title="Rewind 10s (Left Arrow)"
+              aria-keyshortcuts="ArrowLeft j"
+              data-action="skip-back"
+              title="Rewind 10s (Left Arrow / J)"
             >
               <RotateCcw size={17} />
             </button>
@@ -542,7 +553,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onClick={() => onSkip(10)}
               disabled={!hasMedia}
               aria-label="Forward 10 seconds"
-              title="Forward 10s (Right Arrow)"
+              aria-keyshortcuts="ArrowRight l"
+              data-action="skip-forward"
+              title="Forward 10s (Right Arrow / L)"
             >
               <RotateCw size={17} />
             </button>
@@ -552,7 +565,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               type="button"
               className="speed-btn"
               onClick={onCycleRate}
-              title="Playback speed"
+              aria-label={`Playback speed ${playbackRate}x`}
+              aria-keyshortcuts="r"
+              data-action="cycle-speed"
+              title="Cycle playback speed (R or keys 0–5)"
             >
               {playbackRate}x
             </button>
@@ -564,7 +580,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onClick={toggleMute}
               disabled={!hasMedia}
               aria-label={isMuted ? 'Unmute video' : 'Mute video'}
-              title={isMuted ? 'Unmute' : 'Mute'}
+              aria-pressed={isMuted}
+              aria-keyshortcuts="m"
+              data-action="toggle-mute"
+              title={isMuted ? 'Unmute (M)' : 'Mute (M)'}
             >
               {isMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}
             </button>
@@ -579,6 +598,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             type="button"
             className={`btn ${isLiveActive ? 'btn-teal' : 'btn-primary'} interrupt-cta`}
             onClick={onPauseAndAsk}
+            aria-keyshortcuts="i"
+            data-action="pause-and-ask"
             title="Pause video and ask the AI tutor with the current frame (Shortcut: I)"
           >
             {isOfflineMode ? <MessageSquare size={16} /> : <Mic size={16} />}
@@ -591,7 +612,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           onPointerDown={handleTimelinePointerDown}
           onPointerMove={handleTimelinePointerMove}
           onPointerUp={handleTimelinePointerUp}
+          onKeyDown={(e) => {
+            if (!hasMedia) return;
+            if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              onSkip(-5);
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              onSkip(5);
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              onSeek(0);
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              onSeek(safeDuration);
+            }
+          }}
           role="slider"
+          tabIndex={0}
+          data-action="seek-timeline"
           aria-label="Video playback timeline"
           aria-valuemin={0}
           aria-valuemax={Math.round(safeDuration)}
@@ -612,7 +651,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <span className="hide-mobile" style={{ color: 'var(--text-dim)' }}>
-              Space play · ←/→ 10s · I ask · F fullscreen (1–5 speed)
+              Space play · ←/→ 10s · I ask · F fullscreen · ? shortcuts
             </span>
             <button
               id="btn-toggle-transcript-collapse"
@@ -620,6 +659,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               className="transcript-collapse-btn"
               onClick={onToggleTranscriptCollapsed}
               aria-expanded={!transcriptCollapsed}
+              aria-keyshortcuts="h"
+              data-action="toggle-transcript"
+              title={transcriptCollapsed ? 'Show transcript (H)' : 'Hide transcript (H)'}
             >
               {transcriptCollapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
               <span>{transcriptCollapsed ? 'Show Transcript' : 'Hide Transcript'}</span>
