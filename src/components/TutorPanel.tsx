@@ -746,13 +746,20 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
           },
         });
 
+        const assistantTs = Math.max(Date.now(), userMsg.createdAt + 1);
         const assistantMsg: QaMessage = {
-          id: `a-${Date.now()}`,
+          id: `a-${assistantTs}`,
           role: 'assistant',
           text: result.reply,
           mode: 'chat',
-          createdAt: Date.now(),
+          createdAt: assistantTs,
         };
+
+        // Clear optimistic pending/streaming UI before appending so React batches the swap atomically
+        setPendingUserQuestion('');
+        setLocalStreamDraft('');
+        setLocalIsThinking(false);
+        setIsSendingChat(false);
 
         await onAppendMessages([userMsg, assistantMsg], 'chat');
 
@@ -769,13 +776,18 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
         if (err instanceof Error && err.name === 'AbortError') {
           const partial = localStreamLatestRef.current.trim();
           if (partial) {
+            const partialTs = Math.max(Date.now(), userMsg.createdAt + 1);
             const partialMsg: QaMessage = {
-              id: `a-${Date.now()}`,
+              id: `a-${partialTs}`,
               role: 'assistant',
               text: partial,
               mode: 'chat',
-              createdAt: Date.now(),
+              createdAt: partialTs,
             };
+            setPendingUserQuestion('');
+            setLocalStreamDraft('');
+            setLocalIsThinking(false);
+            setIsSendingChat(false);
             await onAppendMessages([userMsg, partialMsg], 'chat');
           }
         } else {
@@ -824,20 +836,28 @@ export const TutorPanel: React.FC<TutorPanelProps> = ({
       }
 
       const sources: GroundingSource[] = Array.isArray(data.sources) ? data.sources : [];
+      const assistantTs = Math.max(Date.now(), userMsg.createdAt + 1);
       const assistantMsg: QaMessage = {
-        id: `a-${Date.now()}`,
+        id: `a-${assistantTs}`,
         role: 'assistant',
         text: data.reply,
         mode: 'chat',
-        createdAt: Date.now(),
+        createdAt: assistantTs,
         ...(sources.length > 0 ? { sources } : {}),
       };
 
-      await onAppendMessages([userMsg, assistantMsg], 'chat');
+      // Clear pending user bubble & thinking indicator in the same render batch as appending messages
+      // so the tutor reply never appears above a duplicate pending user bubble while Firestore saves.
+      setPendingUserQuestion('');
+      setIsSendingChat(false);
+
+      const appendPromise = onAppendMessages([userMsg, assistantMsg], 'chat');
 
       if (tutorVoiceEnabledRef.current) {
         void speakText(assistantMsg.text, assistantMsg.id);
       }
+
+      await appendPromise;
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : 'Unable to reach tutor.');
     } finally {
